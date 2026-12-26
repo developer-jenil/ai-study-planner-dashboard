@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
 const connectDB = require('./config/db');
+const { connectRedis } = require('./config/redis');
 
 // Load environment variables from .env
 dotenv.config();
@@ -9,8 +10,8 @@ dotenv.config();
 // Connect to MongoDB Atlas
 connectDB();
 
-// Initialize Redis connection
-require('./config/redis');
+// Initialize optional Redis connection only when REDIS_URL is configured
+connectRedis();
 
 
 const app = express();

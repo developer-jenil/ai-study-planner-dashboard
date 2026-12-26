@@ -2,32 +2,33 @@ const express = require('express');
 const router = express.Router();
 const auth = require('../middleware/auth');
 const StudyData = require('../models/StudyData');
-const redisClient = require('../config/redis');
+const { getClient, isRedisReady } = require('../config/redis');
 
 // @route   GET /api/dashboard
 // @desc    Get the authenticated user's study planner data
 // @access  Private (Protected by JWT)
 router.get('/', auth, async (req, res) => {
   try {
-    const limit = req.query.limit ? parseInt(req.query.limit) : null;
-    let offset = req.query.offset ? parseInt(req.query.offset) : 0;
+    const limit = req.query.limit !== undefined ? parseInt(req.query.limit, 10) : null;
+    let offset = req.query.offset !== undefined ? parseInt(req.query.offset, 10) : 0;
     if (isNaN(offset) || offset < 0) offset = 0;
 
-    const limitStr = (limit !== null && !isNaN(limit)) ? limit : 'none';
+    const limitStr = (limit !== null && !isNaN(limit) && limit >= 0) ? limit : 'none';
     const cacheKey = `user:dashboard:${req.user.id}:${limitStr}:${offset}`;
 
     // Try to retrieve cached dashboard data from Redis
-    try {
-      const cachedData = await redisClient.get(cacheKey);
-      if (cachedData) {
-        return res.json(JSON.parse(cachedData));
+    if (isRedisReady()) {
+      try {
+        const cachedData = await getClient().get(cacheKey);
+        if (cachedData) {
+          return res.json(JSON.parse(cachedData));
+        }
+      } catch (redisErr) {
+        console.error('Redis GET dashboard failed:', redisErr.message);
       }
-    } catch (redisErr) {
-      console.error('Redis GET dashboard failed:', redisErr.message);
     }
 
-    let projection = {
-      tasks: 1,
+    const projection = {
       userId: 1,
       pomodoroSettings: 1,
       _id: 1
@@ -38,7 +39,12 @@ router.get('/', auth, async (req, res) => {
       const countDoc = await StudyData.findOne({ userId: req.user.id }, { tasks: 1 });
       totalTasks = countDoc && countDoc.tasks ? countDoc.tasks.length : 0;
 
-      projection.tasks = { $slice: [offset, limit] };
+      // MongoDB rejects $slice with count 0, so only include sliced tasks when limit > 0
+      if (limit > 0) {
+        projection.tasks = { $slice: [offset, limit] };
+      }
+    } else {
+      projection.tasks = 1;
     }
 
     const dashboardData = await StudyData.findOne({ userId: req.user.id }, projection).populate('userId', 'email');
@@ -55,10 +61,12 @@ router.get('/', auth, async (req, res) => {
       };
 
       // Cache the default data structure
-      try {
-        await redisClient.set(cacheKey, JSON.stringify(defaultData), { EX: 3600 });
-      } catch (redisErr) {
-        console.error('Redis SET default dashboard failed:', redisErr.message);
+      if (isRedisReady()) {
+        try {
+          await getClient().set(cacheKey, JSON.stringify(defaultData), { EX: 3600 });
+        } catch (redisErr) {
+          console.error('Redis SET default dashboard failed:', redisErr.message);
+        }
       }
 
       return res.json(defaultData);
@@ -67,6 +75,9 @@ router.get('/', auth, async (req, res) => {
     let responseData = dashboardData;
     if (totalTasks !== undefined) {
       responseData = dashboardData.toJSON();
+      if (limit === 0) {
+        responseData.tasks = [];
+      }
       responseData.pagination = {
         totalTasks,
         limit,
@@ -75,10 +86,12 @@ router.get('/', auth, async (req, res) => {
     }
 
     // Cache the retrieved dashboard data in Redis (expires in 1 hour)
-    try {
-      await redisClient.set(cacheKey, JSON.stringify(responseData), { EX: 3600 });
-    } catch (redisErr) {
-      console.error('Redis SET dashboard failed:', redisErr.message);
+    if (isRedisReady()) {
+      try {
+        await getClient().set(cacheKey, JSON.stringify(responseData), { EX: 3600 });
+      } catch (redisErr) {
+        console.error('Redis SET dashboard failed:', redisErr.message);
+      }
     }
 
     return res.json(responseData);
@@ -92,7 +105,11 @@ router.get('/', auth, async (req, res) => {
 // @desc    Create or update the authenticated user's study planner data
 // @access  Private (Protected by JWT)
 router.post('/', auth, async (req, res) => {
-  const { tasks, pomodoroSettings } = req.body;
+  const { tasks, pomodoroSettings } = req.body || {};
+
+  if (tasks !== undefined && !Array.isArray(tasks)) {
+    return res.status(400).json({ msg: 'tasks must be an array' });
+  }
 
   try {
     // Find the document by userId and update it, or create a new one if it doesn't exist
@@ -108,19 +125,22 @@ router.post('/', auth, async (req, res) => {
     );
 
     // Invalidate all Redis dashboard cache keys for this user
-    try {
-      let cursor = '0';
-      const pattern = `user:dashboard:${req.user.id}:*`;
-      do {
-        const reply = await redisClient.scan(cursor, { MATCH: pattern, COUNT: 100 });
-        cursor = reply.cursor;
-        const keys = reply.keys;
-        if (keys && keys.length > 0) {
-          await redisClient.del(keys);
-        }
-      } while (cursor !== '0');
-    } catch (redisErr) {
-      console.error('Redis cache invalidation failed:', redisErr.message);
+    if (isRedisReady()) {
+      try {
+        const redisClient = getClient();
+        let cursor = '0';
+        const pattern = `user:dashboard:${req.user.id}:*`;
+        do {
+          const reply = await redisClient.scan(cursor, { MATCH: pattern, COUNT: 100 });
+          cursor = reply.cursor;
+          const keys = reply.keys;
+          if (keys && keys.length > 0) {
+            await redisClient.del(keys);
+          }
+        } while (cursor !== '0');
+      } catch (redisErr) {
+        console.error('Redis cache invalidation failed:', redisErr.message);
+      }
     }
 
     return res.json(updatedData);
