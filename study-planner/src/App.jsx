@@ -39,6 +39,8 @@ import {
   Leaf,
   Sunset,
   Terminal,
+  Repeat,
+  Ban,
 } from "lucide-react";
 import {
   THEMES,
@@ -47,6 +49,36 @@ import {
   THEME_STORAGE_KEY,
   getNextThemeId,
 } from "./themes";
+import {
+  getLocalToday,
+  localDaysFromNow,
+  extractDateStr,
+  getTaskId,
+  isDailyTask,
+  getCompletedDates,
+  getDailyCompletionCount,
+  isDailyCompletedOn,
+  getDailyLastCalendarDate,
+  isDailyActiveOn,
+  isTaskVisibleOnTasksPage,
+  isTaskCompletedForDate,
+  isTaskOverdue,
+  getDailyCalendarStatus,
+  buildDailyTogglePatch,
+  msUntilNextMidnight,
+  countInclusiveDays,
+  enumerateDates,
+  formatDisplayDate,
+  formatShortDate,
+  diffDays,
+  getTasksForCalendarDate,
+} from "./dailyTaskUtils";
+
+const DAILY_DOT_COLORS = {
+  completed: "#22c55e",
+  missed: "#ef4444",
+  upcoming: "#94a3b8",
+};
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 const PRIORITIES = ["low", "medium", "high"];
@@ -124,12 +156,8 @@ function ThemeSwitcher({ compact = false }) {
   );
 }
 
-const today = () => new Date().toISOString().split("T")[0];
-const daysFromNow = (n) => {
-  const d = new Date();
-  d.setDate(d.getDate() + n);
-  return d.toISOString().split("T")[0];
-};
+const today = () => getLocalToday();
+const daysFromNow = (n) => localDaysFromNow(n);
 
 const DEFAULT_TASKS = [
   {
@@ -189,21 +217,32 @@ const DEFAULT_TASKS = [
 ];
 
 // ─── AI Study Plan Logic ─────────────────────────────────────────────────────
-function generateStudyPlan(tasks) {
+function generateStudyPlan(tasks, todayStr = getLocalToday()) {
+  const getDaysLeft = (t) => {
+    if (isDailyTask(t)) return 0;
+    const due = extractDateStr(t.deadline);
+    return due ? diffDays(todayStr, due) : 0;
+  };
   const score = (t) => {
-    const priorityW = { high: 30, medium: 20, low: 10 }[t.priority];
-    const daysLeft = Math.ceil((new Date(t.deadline) - new Date()) / 86400000);
+    const priorityW = { high: 30, medium: 20, low: 10 }[t.priority] || 10;
+    const daysLeft = getDaysLeft(t);
     return priorityW - Math.max(daysLeft, 0) * 2;
   };
   return tasks
-    .filter((t) => !t.completed)
+    .filter((t) => {
+      if (!isTaskVisibleOnTasksPage(t)) return false;
+      if (isDailyTask(t)) {
+        return isDailyActiveOn(t, todayStr) && !isDailyCompletedOn(t, todayStr);
+      }
+      return !t.completed;
+    })
     .sort((a, b) => score(b) - score(a))
     .slice(0, 3)
     .map((t) => ({
       ...t,
       suggestedHours:
         t.priority === "high" ? 2 : t.priority === "medium" ? 1.5 : 1,
-      daysLeft: Math.ceil((new Date(t.deadline) - new Date()) / 86400000),
+      daysLeft: getDaysLeft(t),
     }));
 }
 
@@ -211,8 +250,10 @@ function generateStudyPlan(tasks) {
 export default function App() {
   const [page, setPage] = useState("dashboard");
   const [tasks, setTasks] = useState([]);
+  const [currentDate, setCurrentDate] = useState(() => getLocalToday());
   const [showAddModal, setShowAddModal] = useState(false);
   const [editTask, setEditTask] = useState(null);
+  const [detailTaskState, setDetailTaskState] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(window.innerWidth > 768);
   const [showPomodoro, setShowPomodoro] = useState(false);
   const [pomodoroSettings, setPomodoroSettings] = useState(POMODORO_DURATIONS);
@@ -284,28 +325,71 @@ export default function App() {
     load();
   }, [token]);
 
+  // Automatically refresh currentDate right after local midnight (12:00 AM)
+  useEffect(() => {
+    let midnightTimer = null;
+    const syncDate = () => {
+      const nextDate = getLocalToday();
+      setCurrentDate((prev) => (prev === nextDate ? prev : nextDate));
+    };
+    const scheduleMidnightTick = () => {
+      if (midnightTimer) clearTimeout(midnightTimer);
+      midnightTimer = setTimeout(() => {
+        syncDate();
+        scheduleMidnightTick();
+      }, msUntilNextMidnight());
+    };
+    scheduleMidnightTick();
+    const intervalId = setInterval(syncDate, 60000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") syncDate();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", syncDate);
+    return () => {
+      if (midnightTimer) clearTimeout(midnightTimer);
+      clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", syncDate);
+    };
+  }, []);
+
   useEffect(() => {
     const urgent = tasks.filter((t) => {
+      if (!isTaskVisibleOnTasksPage(t)) return false;
+      if (isDailyTask(t)) {
+        return isDailyActiveOn(t, currentDate) && !isDailyCompletedOn(t, currentDate);
+      }
       if (t.completed) return false;
-      const d = Math.ceil((new Date(t.deadline) - new Date()) / 86400000);
+      const due = extractDateStr(t.deadline);
+      if (!due) return false;
+      const d = diffDays(currentDate, due);
       return d <= 1 && d >= 0;
     });
     setNotifications(
-      urgent.map((t) => ({
-        id: t.id || t._id,
-        msg: `"${t.title.slice(0, 28)}…" due ${
-          new Date(t.deadline).toDateString() === new Date().toDateString()
-            ? "today"
-            : "tomorrow"
-        }!`,
-      }))
+      urgent.map((t) => {
+        if (isDailyTask(t)) {
+          return {
+            id: getTaskId(t),
+            msg: `"${t.title.slice(0, 28)}${t.title.length > 28 ? "…" : ""}" due today (daily)!`,
+          };
+        }
+        const due = extractDateStr(t.deadline);
+        const isDueToday = due === currentDate;
+        return {
+          id: getTaskId(t),
+          msg: `"${t.title.slice(0, 28)}${t.title.length > 28 ? "…" : ""}" due ${
+            isDueToday ? "today" : "tomorrow"
+          }!`,
+        };
+      })
     );
-  }, [tasks]);
+  }, [tasks, currentDate]);
 
   const syncDashboard = async (updatedTasks, updatedSettings = pomodoroSettings) => {
     if (!token) return;
     try {
-      await fetch(`${API_URL}/dashboard`, {
+      const res = await fetch(`${API_URL}/dashboard`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -319,6 +403,10 @@ export default function App() {
           },
         })
       });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.msg || "Failed to sync dashboard");
+      }
     } catch (e) {
       console.error("Failed to sync dashboard to server", e);
     }
@@ -330,7 +418,14 @@ export default function App() {
   };
 
   const addTask = async (t) => {
-    const local = { ...t, id: Date.now().toString(), completed: false, createdAt: Date.now() };
+    const local = {
+      ...t,
+      id: Date.now().toString(),
+      completed: false,
+      completedDates: t.isDaily ? [] : undefined,
+      dismissed: false,
+      createdAt: Date.now(),
+    };
     const updated = [local, ...tasks];
     setTasks(updated);
     await syncDashboard(updated);
@@ -338,26 +433,59 @@ export default function App() {
   };
 
   const updateTask = async (id, u) => {
-    const updated = tasks.map((t) => (t.id === id || t._id === id ? { ...t, ...u } : t));
+    const targetId = String(id || "");
+    const updated = tasks.map((t) =>
+      getTaskId(t) === targetId ? { ...t, ...u } : t
+    );
     setTasks(updated);
     await syncDashboard(updated);
   };
 
   const deleteTask = async (id) => {
-    const updated = tasks.filter((t) => t.id !== id && t._id !== id);
+    const targetId = String(id || "");
+    const updated = tasks.filter((t) => getTaskId(t) !== targetId);
     setTasks(updated);
+    setDetailTaskState((prev) => (prev && prev.id === targetId ? null : prev));
     await syncDashboard(updated);
   };
 
-  const toggleTask = async (id) => {
-    const t = tasks.find((x) => x.id === id || x._id === id);
+  const toggleTask = async (id, dateStr = currentDate) => {
+    const targetId = String(id || "");
+    const t = tasks.find((x) => getTaskId(x) === targetId);
     if (!t) return;
+    if (isDailyTask(t)) {
+      const patch = buildDailyTogglePatch(t, dateStr, currentDate);
+      await updateTask(targetId, patch);
+      return;
+    }
     const isCompleted = !t.completed;
-    await updateTask(id, {
+    await updateTask(targetId, {
       completed: isCompleted,
       completedAt: isCompleted ? new Date().toISOString() : null
     });
   };
+
+  const toggleDismissDailyTask = async (id) => {
+    const targetId = String(id || "");
+    const t = tasks.find((x) => getTaskId(x) === targetId);
+    if (!t || !isDailyTask(t)) return;
+    const nextDismissed = !t.dismissed;
+    await updateTask(targetId, {
+      dismissed: nextDismissed,
+      dismissedAt: nextDismissed ? currentDate : undefined,
+    });
+  };
+
+  const openTaskDetail = useCallback((task, focusDate) => {
+    const id = getTaskId(task);
+    if (!id) return;
+    setDetailTaskState({ id, focusDate: focusDate || currentDate });
+  }, [currentDate]);
+
+  const activeDetailTask = useMemo(() => {
+    if (!detailTaskState) return null;
+    return tasks.find((t) => getTaskId(t) === detailTaskState.id) || null;
+  }, [detailTaskState, tasks]);
 
   const handleLogout = () => {
     sessionStorage.removeItem("token");
@@ -365,6 +493,7 @@ export default function App() {
     setToken("");
     setUser(null);
     setTasks([]);
+    setDetailTaskState(null);
     setPomodoroSettings(POMODORO_DURATIONS);
   };
 
@@ -444,6 +573,7 @@ export default function App() {
               sidebarOpen={sidebarOpen}
               setSidebarOpen={setSidebarOpen}
               tasks={tasks}
+              currentDate={currentDate}
               setShowPomodoro={setShowPomodoro}
               onLogout={handleLogout}
             />
@@ -475,6 +605,7 @@ export default function App() {
             >
               <Navbar
                 page={page}
+                currentDate={currentDate}
                 notifications={notifications}
                 setNotifications={setNotifications}
                 setShowAddModal={setShowAddModal}
@@ -485,20 +616,33 @@ export default function App() {
               />
               <div className="main-content-container" style={{ padding: "28px 28px 48px", maxWidth: 1400 }}>
                 {page === "dashboard" && (
-                  <Dashboard tasks={tasks} setPage={setPage} />
+                  <Dashboard
+                    tasks={tasks}
+                    currentDate={currentDate}
+                    setPage={setPage}
+                    onOpenTask={openTaskDetail}
+                  />
                 )}
                 {page === "tasks" && (
                   <Tasks
                     tasks={tasks}
+                    currentDate={currentDate}
                     filter={filter}
                     setFilter={setFilter}
                     toggleTask={toggleTask}
                     deleteTask={deleteTask}
                     setEditTask={setEditTask}
                     setShowAddModal={setShowAddModal}
+                    onOpenTask={openTaskDetail}
                   />
                 )}
-                {page === "calendar" && <CalendarPage tasks={tasks} />}
+                {page === "calendar" && (
+                  <CalendarPage
+                    tasks={tasks}
+                    currentDate={currentDate}
+                    onOpenTask={openTaskDetail}
+                  />
+                )}
               </div>
             </main>
           </>
@@ -507,14 +651,31 @@ export default function App() {
         {(showAddModal || editTask) && token && (
           <TaskModal
             task={editTask}
+            currentDate={currentDate}
             onClose={() => {
               setShowAddModal(false);
               setEditTask(null);
             }}
             onSave={(t) => {
-              editTask ? updateTask(editTask.id, t) : addTask(t);
+              editTask ? updateTask(getTaskId(editTask), t) : addTask(t);
               setShowAddModal(false);
               setEditTask(null);
+            }}
+          />
+        )}
+
+        {activeDetailTask && token && (
+          <TaskDetailModal
+            task={activeDetailTask}
+            focusDate={detailTaskState?.focusDate || currentDate}
+            currentDate={currentDate}
+            onClose={() => setDetailTaskState(null)}
+            onToggleComplete={(dateStr) => toggleTask(getTaskId(activeDetailTask), dateStr)}
+            onToggleDismiss={() => toggleDismissDailyTask(getTaskId(activeDetailTask))}
+            onEdit={() => {
+              setEditTask(activeDetailTask);
+              setShowAddModal(true);
+              setDetailTaskState(null);
             }}
           />
         )}
@@ -538,6 +699,7 @@ function Sidebar({
   sidebarOpen,
   setSidebarOpen,
   tasks,
+  currentDate,
   setShowPomodoro,
   onLogout,
 }) {
@@ -547,9 +709,10 @@ function Sidebar({
     { id: "tasks", icon: CheckSquare, label: "Tasks" },
     { id: "calendar", icon: Calendar, label: "Calendar" },
   ];
-  const done = tasks.filter((t) => t.completed).length;
-  const pending = tasks.filter((t) => !t.completed).length;
-  const pct = tasks.length ? Math.round((done / tasks.length) * 100) : 0;
+  const visibleTasks = tasks.filter(isTaskVisibleOnTasksPage);
+  const done = visibleTasks.filter((t) => isTaskCompletedForDate(t, currentDate)).length;
+  const pending = visibleTasks.length - done;
+  const pct = visibleTasks.length ? Math.round((done / visibleTasks.length) * 100) : 0;
 
   return (
     <aside
@@ -799,7 +962,7 @@ function Sidebar({
                 {done}
               </span>
               <span style={{ fontSize: 14, color: theme.textFaint }}>
-                / {tasks.length} tasks
+                / {visibleTasks.length} tasks
               </span>
             </div>
             <div
@@ -884,7 +1047,7 @@ function Sidebar({
 }
 
 // ─── Navbar ──────────────────────────────────────────────────────────────────
-function Navbar({ page, notifications, setNotifications, setShowAddModal, sidebarOpen, setSidebarOpen, user, onLogout }) {
+function Navbar({ page, currentDate, notifications, setNotifications, setShowAddModal, sidebarOpen, setSidebarOpen, user, onLogout }) {
   const { theme, glass } = useTheme();
   const [showN, setShowN] = useState(false);
   const [showProfileDropdown, setShowProfileDropdown] = useState(false);
@@ -893,6 +1056,11 @@ function Navbar({ page, notifications, setNotifications, setShowAddModal, sideba
     tasks: "My Tasks",
     calendar: "Calendar",
   };
+  const headerDateObj = useMemo(() => {
+    if (!currentDate) return new Date();
+    const [y, m, d] = currentDate.split("-").map(Number);
+    return new Date(y, m - 1, d);
+  }, [currentDate]);
 
   return (
     <div
@@ -947,7 +1115,7 @@ function Navbar({ page, notifications, setNotifications, setShowAddModal, sideba
               marginTop: 2,
             }}
           >
-            {new Date().toLocaleDateString("en-US", {
+            {headerDateObj.toLocaleDateString("en-US", {
               weekday: "long",
               year: "numeric",
               month: "long",
@@ -1226,28 +1394,29 @@ function Navbar({ page, notifications, setNotifications, setShowAddModal, sideba
 }
 
 // ─── Dashboard ───────────────────────────────────────────────────────────────
-function Dashboard({ tasks, setPage }) {
+function Dashboard({ tasks, currentDate, setPage, onOpenTask }) {
   const { theme, glass } = useTheme();
-  const { completed, pending, overdue, pct, plan, weeklyData, priorityData, subjectData } = useMemo(() => {
-    const comp = tasks.filter((t) => t.completed).length;
-    const pend = tasks.filter((t) => !t.completed).length;
-    const now = new Date();
-    const ov = tasks.filter(
-      (t) => !t.completed && new Date(t.deadline) < now
-    ).length;
-    const rate = tasks.length ? Math.round((comp / tasks.length) * 100) : 0;
+  const { totalCount, completed, pending, overdue, pct, plan, weeklyData, priorityData, subjectData } = useMemo(() => {
+    const visibleTasks = tasks.filter(isTaskVisibleOnTasksPage);
+    const comp = visibleTasks.filter((t) => isTaskCompletedForDate(t, currentDate)).length;
+    const pend = visibleTasks.length - comp;
+    const ov = visibleTasks.filter((t) => isTaskOverdue(t, currentDate)).length;
+    const rate = visibleTasks.length ? Math.round((comp / visibleTasks.length) * 100) : 0;
 
-    // Weekly chart data (last 7 days)
+    // Weekly chart data (last 7 local calendar days)
+    const [cy, cm, cd] = currentDate.split("-").map(Number);
+    const baseDate = new Date(cy, cm - 1, cd);
     const wk = Array.from({ length: 7 }, (_, i) => {
-      const d = new Date();
-      d.setDate(d.getDate() - 6 + i);
-      const ds = d.toISOString().split("T")[0];
+      const d = new Date(cy, cm - 1, cd - 6 + i);
+      const ds = localDaysFromNow(-6 + i, baseDate);
       const c = tasks.filter((t) => {
+        if (isDailyTask(t)) {
+          return isDailyCompletedOn(t, ds);
+        }
         if (!t.completed) return false;
         const dateSource = t.completedAt || t.updatedAt || t.deadline;
         if (!dateSource) return false;
-        const tDate = typeof dateSource === "string" ? dateSource.split("T")[0] : new Date(dateSource).toISOString().split("T")[0];
-        return tDate === ds;
+        return extractDateStr(dateSource) === ds;
       }).length;
       return {
         day: d.toLocaleDateString("en", { weekday: "short" }),
@@ -1259,34 +1428,35 @@ function Dashboard({ tasks, setPage }) {
     // Priority distribution
     const prio = PRIORITIES.map((p) => ({
       name: p.charAt(0).toUpperCase() + p.slice(1),
-      value: tasks.filter((t) => t.priority === p).length,
+      value: visibleTasks.filter((t) => t.priority === p).length,
       color: theme.priority[p],
     })).filter((d) => d.value > 0);
 
     // Subject data
-    const uniqueSubjectsInTasks = Array.from(new Set(tasks.map((t) => t.subject).filter(Boolean)));
+    const uniqueSubjectsInTasks = Array.from(new Set(visibleTasks.map((t) => t.subject).filter(Boolean)));
     const subj = uniqueSubjectsInTasks.map((s, i) => ({
       subject: s.length > 7 ? s.slice(0, 7) : s,
-      Tasks: tasks.filter((t) => t.subject === s).length,
+      Tasks: visibleTasks.filter((t) => t.subject === s).length,
       color: theme.subjectColors[i % theme.subjectColors.length],
     })).filter((d) => d.Tasks > 0);
 
     return {
+      totalCount: visibleTasks.length,
       completed: comp,
       pending: pend,
       overdue: ov,
       pct: rate,
-      plan: generateStudyPlan(tasks),
+      plan: generateStudyPlan(visibleTasks, currentDate),
       weeklyData: wk,
       priorityData: prio,
       subjectData: subj,
     };
-  }, [tasks, theme.priority, theme.subjectColors]);
+  }, [tasks, currentDate, theme.priority, theme.subjectColors]);
 
   const stats = [
     {
       label: "Total Tasks",
-      value: tasks.length,
+      value: totalCount,
       icon: "📋",
       color: theme.statColors.total,
       bg: `rgba(${theme.primaryRgb},0.13)`,
@@ -1774,8 +1944,9 @@ function Dashboard({ tasks, setPage }) {
                   : [theme.tertiaryRgb, theme.tertiarySoft];
               return (
                 <div
-                  key={task.id}
+                  key={getTaskId(task)}
                   className="plan-row"
+                  onClick={() => onOpenTask && onOpenTask(task, currentDate)}
                   style={{
                     display: "flex",
                     alignItems: "center",
@@ -1784,6 +1955,7 @@ function Dashboard({ tasks, setPage }) {
                     borderRadius: 13,
                     background: `rgba(${accent[0]},0.10)`,
                     border: `1px solid rgba(${accent[0]},0.24)`,
+                    cursor: onOpenTask ? "pointer" : "default",
                   }}
                 >
                   <div
@@ -1830,8 +2002,12 @@ function Dashboard({ tasks, setPage }) {
                       <span>{task.subject}</span>
                       <span>·</span>
                       <span>
-                        {task.daysLeft <= 0
+                        {isDailyTask(task)
+                          ? "Due today (daily)"
+                          : task.daysLeft < 0
                           ? "⚠️ Overdue!"
+                          : task.daysLeft === 0
+                          ? "Due today"
                           : task.daysLeft === 1
                           ? "Due tomorrow"
                           : `${task.daysLeft} days left`}
@@ -1869,29 +2045,33 @@ function Dashboard({ tasks, setPage }) {
 // ─── Tasks Page ───────────────────────────────────────────────────────────────
 function Tasks({
   tasks,
+  currentDate,
   filter,
   setFilter,
   toggleTask,
   deleteTask,
   setEditTask,
   setShowAddModal,
+  onOpenTask,
 }) {
   const { theme, glass } = useTheme();
+  const visibleTasks = tasks.filter(isTaskVisibleOnTasksPage);
   const dynamicSubjects = Array.from(
-    new Set([...SUBJECTS, ...tasks.map((t) => t.subject).filter(Boolean)])
+    new Set([...SUBJECTS, ...visibleTasks.map((t) => t.subject).filter(Boolean)])
   ).sort();
 
-  const filtered = tasks.filter((t) => {
+  const filtered = visibleTasks.filter((t) => {
     if (filter.priority !== "all" && t.priority !== filter.priority)
       return false;
     if (filter.subject !== "all" && t.subject !== filter.subject) return false;
-    if (filter.status === "completed" && !t.completed) return false;
-    if (filter.status === "pending" && t.completed) return false;
+    const isDone = isTaskCompletedForDate(t, currentDate);
+    if (filter.status === "completed" && !isDone) return false;
+    if (filter.status === "pending" && isDone) return false;
     return true;
   });
 
-  const pending = filtered.filter((t) => !t.completed);
-  const completed = filtered.filter((t) => t.completed);
+  const pending = filtered.filter((t) => !isTaskCompletedForDate(t, currentDate));
+  const completed = filtered.filter((t) => isTaskCompletedForDate(t, currentDate));
 
   const selStyle = {
     background: theme.surfaceSoft,
@@ -2008,13 +2188,15 @@ function Tasks({
               >
                 {pending.map((t, i) => (
                   <TaskCard
-                    key={t.id}
+                    key={getTaskId(t)}
                     task={t}
+                    currentDate={currentDate}
                     index={i}
                     toggleTask={toggleTask}
                     deleteTask={deleteTask}
                     setEditTask={setEditTask}
                     setShowAddModal={setShowAddModal}
+                    onOpenTask={onOpenTask}
                   />
                 ))}
               </div>
@@ -2042,13 +2224,15 @@ function Tasks({
               >
                 {completed.map((t, i) => (
                   <TaskCard
-                    key={t.id}
+                    key={getTaskId(t)}
                     task={t}
+                    currentDate={currentDate}
                     index={i}
                     toggleTask={toggleTask}
                     deleteTask={deleteTask}
                     setEditTask={setEditTask}
                     setShowAddModal={setShowAddModal}
+                    onOpenTask={onOpenTask}
                   />
                 ))}
               </div>
@@ -2062,20 +2246,41 @@ function Tasks({
 
 const TaskCard = memo(function TaskCard({
   task,
+  currentDate,
   index,
   toggleTask,
   deleteTask,
   setEditTask,
   setShowAddModal,
+  onOpenTask,
 }) {
   const { theme, glass } = useTheme();
-  const daysLeft = Math.ceil((new Date(task.deadline) - new Date()) / 86400000);
-  const isOverdue = daysLeft < 0 && !task.completed;
-  const pc = theme.priority[task.priority];
+  const isDaily = isDailyTask(task);
+  const taskId = getTaskId(task);
+  const isCompletedToday = isDaily ? isDailyCompletedOn(task, currentDate) : Boolean(task.completed);
+  const isBeforeStart = isDaily && currentDate < task.startDate;
+  const isEnded = isDaily && currentDate > task.endDate;
+  const isDisplayCompleted = isDaily ? (isEnded || isCompletedToday) : isCompletedToday;
+  const completionCount = isDaily ? getDailyCompletionCount(task) : 0;
+  const totalScheduledDays = isDaily ? countInclusiveDays(task.startDate, task.endDate) : 0;
+  const dueDateStr = !isDaily ? extractDateStr(task.deadline) : "";
+  const daysLeft = !isDaily && dueDateStr ? diffDays(currentDate, dueDateStr) : 0;
+  const isOverdue = !isDaily && Boolean(dueDateStr) && daysLeft < 0 && !isCompletedToday;
+  const pc = theme.priority[task.priority] || theme.priority.medium;
+  const canToggleToday = !isDaily || (!isBeforeStart && !isEnded);
 
   return (
     <div
-      className={`afu s${Math.min(index + 1, 6)} task-card${task.completed ? " task-card-completed" : ""}`}
+      className={`afu s${Math.min(index + 1, 6)} task-card${isDisplayCompleted ? " task-card-completed" : ""}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => onOpenTask && onOpenTask(task, currentDate)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpenTask && onOpenTask(task, currentDate);
+        }
+      }}
       style={{
         ...glass,
         borderRadius: 16,
@@ -2086,9 +2291,11 @@ const TaskCard = memo(function TaskCard({
             : theme.border
         }`,
         boxShadow: theme.glassCardShadow,
-        opacity: task.completed ? 0.65 : 1,
+        opacity: isDisplayCompleted ? 0.72 : 1,
         position: "relative",
         overflow: "hidden",
+        display: "flex",
+        flexDirection: "column",
       }}
     >
       {/* Left priority strip */}
@@ -2104,27 +2311,50 @@ const TaskCard = memo(function TaskCard({
         }}
       />
 
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 12 }}>
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 12, flex: 1 }}>
         {/* Checkbox */}
         <button
-          onClick={() => toggleTask(task.id)}
-          aria-label={task.completed ? "Mark incomplete" : "Mark complete"}
+          type="button"
+          disabled={!canToggleToday}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (canToggleToday) toggleTask(taskId, currentDate);
+          }}
+          title={
+            isBeforeStart
+              ? `Starts on ${formatDisplayDate(task.startDate)}`
+              : isEnded
+              ? `Daily schedule ended on ${formatDisplayDate(task.endDate)}`
+              : isDisplayCompleted
+              ? "Mark incomplete"
+              : "Mark complete"
+          }
+          aria-label={
+            isBeforeStart
+              ? "Scheduled for a future date"
+              : isEnded
+              ? "Daily schedule ended"
+              : isDisplayCompleted
+              ? "Mark incomplete"
+              : "Mark complete"
+          }
           style={{
             width: 24,
             height: 24,
             borderRadius: 7,
             flexShrink: 0,
             marginTop: 1,
-            border: task.completed ? "none" : `2px solid ${pc}`,
-            background: task.completed ? pc : "transparent",
-            cursor: "pointer",
+            border: isDisplayCompleted ? "none" : `2px solid ${pc}`,
+            background: isDisplayCompleted ? pc : "transparent",
+            cursor: canToggleToday ? "pointer" : "not-allowed",
+            opacity: canToggleToday ? 1 : 0.55,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
             transition: "background-color .15s ease",
           }}
         >
-          {task.completed && <Check size={13} color={theme.onPrimary} strokeWidth={3} />}
+          {isDisplayCompleted && <Check size={13} color={theme.onPrimary} strokeWidth={3} />}
         </button>
 
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -2133,8 +2363,8 @@ const TaskCard = memo(function TaskCard({
               fontWeight: 700,
               fontSize: 14,
               marginBottom: 6,
-              textDecoration: task.completed ? "line-through" : "none",
-              color: task.completed ? theme.textFaint : theme.text,
+              textDecoration: isDisplayCompleted ? "line-through" : "none",
+              color: isDisplayCompleted ? theme.textFaint : theme.text,
               lineHeight: 1.4,
             }}
           >
@@ -2148,6 +2378,10 @@ const TaskCard = memo(function TaskCard({
                 marginBottom: 8,
                 whiteSpace: "pre-wrap",
                 lineHeight: 1.4,
+                display: "-webkit-box",
+                WebkitLineClamp: 3,
+                WebkitBoxOrient: "vertical",
+                overflow: "hidden",
               }}
             >
               {task.description}
@@ -2158,7 +2392,7 @@ const TaskCard = memo(function TaskCard({
               display: "flex",
               gap: 6,
               flexWrap: "wrap",
-              marginBottom: 10,
+              marginBottom: 12,
             }}
           >
             <span
@@ -2185,84 +2419,159 @@ const TaskCard = memo(function TaskCard({
             >
               {task.subject}
             </span>
+            {isDaily && (
+              <span
+                style={{
+                  padding: "3px 8px",
+                  borderRadius: 6,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  background: `rgba(${theme.primaryRgb},0.16)`,
+                  color: theme.primarySoft,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                <Repeat size={10} />
+                Daily · {formatShortDate(task.startDate)}–{formatShortDate(task.endDate)}
+              </span>
+            )}
           </div>
+        </div>
+      </div>
+
+      {/* Bottom bar: status left, daily completion count dead center, actions right */}
+      <div
+        style={{
+          display: isDaily ? "grid" : "flex",
+          gridTemplateColumns: isDaily ? "1fr auto 1fr" : undefined,
+          alignItems: "center",
+          justifyContent: isDaily ? undefined : "space-between",
+          gap: 8,
+          marginTop: "auto",
+          paddingLeft: isDaily ? 0 : 36,
+        }}
+      >
+        <div
+          style={{
+            fontSize: 12,
+            color: isOverdue
+              ? theme.dangerText
+              : isDisplayCompleted
+              ? theme.primarySoft
+              : theme.textSubtle,
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            minWidth: 0,
+          }}
+        >
+          <Clock size={12} style={{ flexShrink: 0 }} />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {isDaily
+              ? isEnded
+                ? "✓ Ended"
+                : isCompletedToday
+                ? "✓ Done today"
+                : isBeforeStart
+                ? `Starts ${formatShortDate(task.startDate)}`
+                : "⚡ Due today"
+              : isCompletedToday
+              ? "✓ Done"
+              : isOverdue
+              ? `Overdue by ${Math.abs(daysLeft)}d`
+              : daysLeft === 0
+              ? "⚡ Due today!"
+              : `${daysLeft}d left`}
+          </span>
+        </div>
+
+        {isDaily && (
           <div
+            title={`Completed ${completionCount} day${completionCount === 1 ? "" : "s"} out of ${totalScheduledDays}`}
+            aria-label={`Completed ${completionCount} times`}
             style={{
-              display: "flex",
+              minWidth: 28,
+              height: 24,
+              padding: "0 9px",
+              borderRadius: 999,
+              background:
+                completionCount > 0
+                  ? "rgba(34,197,94,0.18)"
+                  : theme.surfaceSoft,
+              border: `1px solid ${
+                completionCount > 0
+                  ? "rgba(34,197,94,0.45)"
+                  : theme.borderStrong
+              }`,
+              color: completionCount > 0 ? "#4ade80" : theme.textMuted,
+              fontSize: 12,
+              fontWeight: 800,
+              display: "inline-flex",
               alignItems: "center",
-              justifyContent: "space-between",
+              justifyContent: "center",
+              justifySelf: "center",
+              fontVariantNumeric: "tabular-nums",
             }}
           >
-            <div
-              style={{
-                fontSize: 12,
-                color: isOverdue
-                  ? theme.dangerText
-                  : task.completed
-                  ? theme.primarySoft
-                  : theme.textSubtle,
-                display: "flex",
-                alignItems: "center",
-                gap: 4,
-              }}
-            >
-              <Clock size={12} />
-              {task.completed
-                ? "✓ Done"
-                : isOverdue
-                ? `Overdue by ${Math.abs(daysLeft)}d`
-                : daysLeft === 0
-                ? "⚡ Due today!"
-                : `${daysLeft}d left`}
-            </div>
-            <div
-              className="task-card-actions"
-              style={{
-                display: "flex",
-                gap: 6,
-              }}
-            >
-              <button
-                onClick={() => {
-                  setEditTask(task);
-                  setShowAddModal(true);
-                }}
-                aria-label="Edit task"
-                style={{
-                  width: 30,
-                  height: 30,
-                  borderRadius: 8,
-                  border: "none",
-                  background: `rgba(${theme.primaryRgb},0.18)`,
-                  color: theme.primarySoft,
-                  cursor: "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Edit3 size={13} />
-              </button>
-              <button
-                onClick={() => deleteTask(task.id)}
-                aria-label="Delete task"
-                style={{
-                  width: 30,
-                  height: 30,
-                  borderRadius: 8,
-                  border: "none",
-                  background: `rgba(${theme.dangerRgb},0.18)`,
-                  color: theme.dangerText,
-                  cursor: "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Trash2 size={13} />
-              </button>
-            </div>
+            {completionCount}
           </div>
+        )}
+
+        <div
+          className="task-card-actions"
+          style={{
+            display: "flex",
+            gap: 6,
+            justifySelf: isDaily ? "end" : undefined,
+          }}
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setEditTask(task);
+              setShowAddModal(true);
+            }}
+            aria-label="Edit task"
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              border: "none",
+              background: `rgba(${theme.primaryRgb},0.18)`,
+              color: theme.primarySoft,
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Edit3 size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              deleteTask(taskId);
+            }}
+            aria-label="Delete task"
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              border: "none",
+              background: `rgba(${theme.dangerRgb},0.18)`,
+              color: theme.dangerText,
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Trash2 size={13} />
+          </button>
         </div>
       </div>
     </div>
@@ -2270,7 +2579,7 @@ const TaskCard = memo(function TaskCard({
 });
 
 // ─── Calendar ─────────────────────────────────────────────────────────────────
-function CalendarPage({ tasks }) {
+function CalendarPage({ tasks, currentDate, onOpenTask }) {
   const { theme, glass } = useTheme();
   const [cur, setCur] = useState(new Date());
   const [selectedDay, setSelectedDay] = useState(null);
@@ -2278,18 +2587,14 @@ function CalendarPage({ tasks }) {
     mo = cur.getMonth();
   const firstDay = new Date(yr, mo, 1).getDay();
   const daysInMonth = new Date(yr, mo + 1, 0).getDate();
-  const todayStr = today();
+  const todayStr = currentDate || getLocalToday();
 
   const getDay = (d) => {
     const ds = `${yr}-${String(mo + 1).padStart(2, "0")}-${String(d).padStart(
       2,
       "0"
     )}`;
-    const dayTasks = tasks.filter((t) => {
-      if (!t.deadline) return false;
-      const tDate = typeof t.deadline === "string" ? t.deadline.split("T")[0] : new Date(t.deadline).toISOString().split("T")[0];
-      return tDate === ds;
-    });
+    const dayTasks = getTasksForCalendarDate(tasks, ds);
     return { ds, dayTasks };
   };
 
@@ -2444,24 +2749,68 @@ function CalendarPage({ tasks }) {
                 <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                   {/* Desktop Title indicators */}
                   <div className="calendar-task-titles" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    {dayTasks.slice(0, 2).map((t) => (
-                      <div
-                        key={t.id}
-                        style={{
-                          fontSize: 10,
-                          padding: "2px 5px",
-                          borderRadius: 4,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                          background: theme.priority[t.priority] + "26",
-                          color: theme.priority[t.priority],
-                          fontWeight: 600,
-                        }}
-                      >
-                        {t.title}
-                      </div>
-                    ))}
+                    {dayTasks.slice(0, 2).map((t) => {
+                      const isDaily = isDailyTask(t);
+                      const dailyStatus = isDaily ? getDailyCalendarStatus(t, ds, todayStr) : null;
+                      const dotColor = isDaily ? DAILY_DOT_COLORS[dailyStatus] : null;
+                      const pc = theme.priority[t.priority] || theme.priority.medium;
+                      return (
+                        <div
+                          key={getTaskId(t)}
+                          title={
+                            isDaily
+                              ? `${t.title} — ${
+                                  dailyStatus === "completed"
+                                    ? "Completed"
+                                    : dailyStatus === "missed"
+                                    ? "Not completed"
+                                    : "Upcoming"
+                                }${t.dismissed ? " (Dismissed)" : ""}`
+                              : t.title
+                          }
+                          style={{
+                            fontSize: 10,
+                            padding: "2px 5px",
+                            borderRadius: 4,
+                            background: pc + "26",
+                            color: pc,
+                            fontWeight: 600,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 4,
+                            minWidth: 0,
+                          }}
+                        >
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              minWidth: 0,
+                            }}
+                          >
+                            {t.title}
+                          </span>
+                          {isDaily && (
+                            <span
+                              aria-label={dailyStatus}
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: "50%",
+                                background: dotColor,
+                                flexShrink: 0,
+                                boxShadow:
+                                  dailyStatus === "upcoming"
+                                    ? "none"
+                                    : `0 0 4px ${dotColor}99`,
+                              }}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
                     {dayTasks.length > 2 && (
                       <div
                         style={{
@@ -2487,17 +2836,23 @@ function CalendarPage({ tasks }) {
                       marginTop: 4,
                     }}
                   >
-                    {dayTasks.map((t) => (
-                      <div
-                        key={t.id}
-                        style={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: "50%",
-                          background: theme.priority[t.priority],
-                        }}
-                      />
-                    ))}
+                    {dayTasks.map((t) => {
+                      const isDaily = isDailyTask(t);
+                      const dotColor = isDaily
+                        ? DAILY_DOT_COLORS[getDailyCalendarStatus(t, ds, todayStr)]
+                        : theme.priority[t.priority] || theme.priority.medium;
+                      return (
+                        <div
+                          key={getTaskId(t)}
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: "50%",
+                            background: dotColor,
+                          }}
+                        />
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -2516,9 +2871,12 @@ function CalendarPage({ tasks }) {
           }}
         >
           {[
-            { c: theme.priority.high, l: "High" },
-            { c: theme.priority.medium, l: "Medium" },
-            { c: theme.priority.low, l: "Low" },
+            { c: theme.priority.high, l: "High priority", round: false },
+            { c: theme.priority.medium, l: "Medium priority", round: false },
+            { c: theme.priority.low, l: "Low priority", round: false },
+            { c: DAILY_DOT_COLORS.completed, l: "Daily completed", round: true },
+            { c: DAILY_DOT_COLORS.missed, l: "Daily not completed", round: true },
+            { c: DAILY_DOT_COLORS.upcoming, l: "Daily upcoming", round: true },
           ].map((x) => (
             <div
               key={x.l}
@@ -2534,11 +2892,11 @@ function CalendarPage({ tasks }) {
                 style={{
                   width: 9,
                   height: 9,
-                  borderRadius: 2,
+                  borderRadius: x.round ? "50%" : 2,
                   background: x.c,
                 }}
               />
-              {x.l} priority
+              {x.l}
             </div>
           ))}
         </div>
@@ -2547,11 +2905,7 @@ function CalendarPage({ tasks }) {
       {/* Selected day detail */}
       {selectedDay &&
         (() => {
-          const dayTasks = tasks.filter((t) => {
-            if (!t.deadline) return false;
-            const tDate = typeof t.deadline === "string" ? t.deadline.split("T")[0] : new Date(t.deadline).toISOString().split("T")[0];
-            return tDate === selectedDay;
-          });
+          const dayTasks = getTasksForCalendarDate(tasks, selectedDay);
           return (
             <div
               className="afu s1 theme-surface"
@@ -2580,70 +2934,168 @@ function CalendarPage({ tasks }) {
                   No tasks scheduled for this day.
                 </div>
               ) : (
-                dayTasks.map((t) => (
-                  <div
-                    key={t.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: 10,
-                      padding: "10px 12px",
-                      borderRadius: 10,
-                      background: theme.surfaceSubtle,
-                      marginBottom: 7,
-                      border: `1px solid ${theme.borderSubtle}`,
-                    }}
-                  >
-                    <div
+                dayTasks.map((t) => {
+                  const isDaily = isDailyTask(t);
+                  const dailyStatus = isDaily ? getDailyCalendarStatus(t, selectedDay, todayStr) : null;
+                  const dailyDotColor = isDaily ? DAILY_DOT_COLORS[dailyStatus] : null;
+                  const isDone = isDaily ? dailyStatus === "completed" : Boolean(t.completed);
+                  const pc = theme.priority[t.priority] || theme.priority.medium;
+                  return (
+                    <button
+                      type="button"
+                      key={getTaskId(t)}
+                      className="cal-task-row-btn"
+                      onClick={() => onOpenTask && onOpenTask(t, selectedDay)}
                       style={{
-                        width: 9,
-                        height: 9,
-                        borderRadius: "50%",
-                        background: theme.priority[t.priority],
-                        flexShrink: 0,
-                        marginTop: 5,
-                      }}
-                    />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div
-                        style={{
-                          fontSize: 13.5,
-                          fontWeight: 600,
-                          textDecoration: t.completed ? "line-through" : "none",
-                          color: t.completed ? theme.textFaint : theme.text,
-                        }}
-                      >
-                        {t.title}
-                      </div>
-                      {t.description && (
-                        <div
-                          style={{
-                            fontSize: 12,
-                            color: theme.textSubtle,
-                            marginTop: 4,
-                            whiteSpace: "pre-wrap",
-                            lineHeight: 1.4,
-                          }}
-                        >
-                          {t.description}
-                        </div>
-                      )}
-                    </div>
-                    <span
-                      style={{
-                        fontSize: 11,
-                        padding: "2px 7px",
-                        borderRadius: 5,
-                        background: theme.surfaceSoft,
-                        color: theme.textMuted,
-                        flexShrink: 0,
+                        width: "100%",
+                        textAlign: "left",
+                        cursor: onOpenTask ? "pointer" : "default",
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: 10,
+                        padding: "10px 12px",
+                        borderRadius: 10,
+                        background: theme.surfaceSubtle,
+                        marginBottom: 7,
+                        border: `1px solid ${theme.borderSubtle}`,
                       }}
                     >
-                      {t.subject}
-                    </span>
-                    {t.completed && <Check size={13} color={theme.priority.low} style={{ flexShrink: 0, marginTop: 3 }} />}
-                  </div>
-                ))
+                      <div
+                        style={{
+                          width: 9,
+                          height: 9,
+                          borderRadius: "50%",
+                          background: pc,
+                          flexShrink: 0,
+                          marginTop: 5,
+                        }}
+                      />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 7,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: 13.5,
+                              fontWeight: 600,
+                              textDecoration: isDone ? "line-through" : "none",
+                              color: isDone ? theme.textFaint : theme.text,
+                            }}
+                          >
+                            {t.title}
+                          </span>
+                          {isDaily && (
+                            <span
+                              aria-label={`Daily task ${dailyStatus}`}
+                              title={
+                                dailyStatus === "completed"
+                                  ? "Completed on this date"
+                                  : dailyStatus === "missed"
+                                  ? "Not completed on this date"
+                                  : "Upcoming scheduled day"
+                              }
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: "50%",
+                                background: dailyDotColor,
+                                display: "inline-block",
+                                flexShrink: 0,
+                                boxShadow:
+                                  dailyStatus === "upcoming"
+                                    ? "none"
+                                    : `0 0 6px ${dailyDotColor}99`,
+                              }}
+                            />
+                          )}
+                          {isDaily && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: "1px 6px",
+                                borderRadius: 5,
+                                background: `rgba(${theme.primaryRgb},0.14)`,
+                                color: theme.primarySoft,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 3,
+                              }}
+                            >
+                              <Repeat size={9} />
+                              Daily
+                            </span>
+                          )}
+                          {isDaily && t.dismissed && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: "1px 6px",
+                                borderRadius: 5,
+                                background: `rgba(${theme.dangerRgb},0.14)`,
+                                color: theme.dangerText,
+                              }}
+                            >
+                              Dismissed
+                            </span>
+                          )}
+                        </div>
+                        {t.description && (
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: theme.textSubtle,
+                              marginTop: 4,
+                              whiteSpace: "pre-wrap",
+                              lineHeight: 1.4,
+                            }}
+                          >
+                            {t.description}
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        style={{
+                          fontSize: 11,
+                          padding: "2px 7px",
+                          borderRadius: 5,
+                          background: theme.surfaceSoft,
+                          color: theme.textMuted,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {t.subject}
+                      </span>
+                      {isDaily ? (
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 700,
+                            color: dailyDotColor,
+                            flexShrink: 0,
+                            marginTop: 2,
+                          }}
+                        >
+                          {dailyStatus === "completed"
+                            ? "Completed"
+                            : dailyStatus === "missed"
+                            ? "Missed"
+                            : "Upcoming"}
+                        </span>
+                      ) : (
+                        t.completed && (
+                          <Check size={13} color={theme.priority.low} style={{ flexShrink: 0, marginTop: 3 }} />
+                        )
+                      )}
+                    </button>
+                  );
+                })
               )}
             </div>
           );
@@ -2653,23 +3105,72 @@ function CalendarPage({ tasks }) {
 }
 
 // ─── Task Modal ───────────────────────────────────────────────────────────────
-function TaskModal({ task, onClose, onSave }) {
+function TaskModal({ task, currentDate, onClose, onSave }) {
   const { theme, glass } = useTheme();
+  const todayStr = currentDate || getLocalToday();
+  const existingDeadline = extractDateStr(task?.deadline) || todayStr;
+  const existingStartDate = task?.startDate || todayStr;
+  const existingEndDate = task?.endDate || localDaysFromNow(6);
+
   const [form, setForm] = useState({
     title: task?.title || "",
     priority: task?.priority || "medium",
-    deadline: task?.deadline || today(),
+    deadline: existingDeadline,
     subject: task?.subject || "Other",
     description: task?.description || "",
+    isDaily: Boolean(task?.isDaily),
+    startDate: existingStartDate,
+    endDate: existingEndDate < existingStartDate ? existingStartDate : existingEndDate,
   });
   const [error, setError] = useState("");
+  const [dateError, setDateError] = useState("");
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  const scheduleDays = form.isDaily
+    ? countInclusiveDays(form.startDate, form.endDate)
+    : 0;
 
   const handleSave = () => {
     if (!form.title.trim()) {
       setError("Task title is required.");
       return;
     }
-    onSave(form);
+    if (form.isDaily) {
+      if (!form.startDate || !form.endDate) {
+        setDateError("Please choose both starting and ending dates.");
+        return;
+      }
+      if (form.endDate < form.startDate) {
+        setDateError("Ending date cannot be earlier than starting date.");
+        return;
+      }
+      onSave({
+        title: form.title.trim(),
+        priority: form.priority,
+        subject: form.subject,
+        description: form.description,
+        isDaily: true,
+        startDate: form.startDate,
+        endDate: form.endDate,
+        deadline: form.endDate,
+      });
+      return;
+    }
+    onSave({
+      title: form.title.trim(),
+      priority: form.priority,
+      subject: form.subject,
+      description: form.description,
+      isDaily: false,
+      deadline: form.deadline || todayStr,
+    });
   };
 
   const inputStyle = {
@@ -2693,6 +3194,7 @@ function TaskModal({ task, onClose, onSave }) {
 
   return (
     <div
+      onClick={onClose}
       style={{
         position: "fixed",
         inset: 0,
@@ -2707,13 +3209,16 @@ function TaskModal({ task, onClose, onSave }) {
     >
       <div
         className="asi theme-surface"
+        onClick={(e) => e.stopPropagation()}
         style={{
           ...glass,
           background: theme.modalBg,
           borderRadius: 22,
           padding: "28px 30px",
           width: "100%",
-          maxWidth: 450,
+          maxWidth: 460,
+          maxHeight: "90vh",
+          overflowY: "auto",
           border: `1px solid ${theme.borderStrong}`,
           boxShadow: theme.modalShadow,
         }}
@@ -2723,7 +3228,9 @@ function TaskModal({ task, onClose, onSave }) {
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            gap: 10,
             marginBottom: 24,
+            flexWrap: "wrap",
           }}
         >
           <div>
@@ -2737,28 +3244,68 @@ function TaskModal({ task, onClose, onSave }) {
                 marginTop: 2,
               }}
             >
-              {task ? "Update task details" : "Add a new study task"}
+              {form.isDaily
+                ? "Repeats every day after 12:00 AM"
+                : task
+                ? "Update task details"
+                : "Add a new study task"}
             </div>
           </div>
-          <button
-            className="icon-btn"
-            onClick={onClose}
-            aria-label="Close modal"
-            style={{
-              width: 34,
-              height: 34,
-              borderRadius: 9,
-              border: `1px solid transparent`,
-              background: theme.surfaceSoft,
-              color: theme.textMuted,
-              cursor: "pointer",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <X size={16} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <label
+              className="daily-checkbox-pill"
+              title="Enable daily schedule from a starting date to an ending date"
+              style={{
+                border: `1px solid ${
+                  form.isDaily ? theme.primary : theme.borderStrong
+                }`,
+                background: form.isDaily
+                  ? `rgba(${theme.primaryRgb},0.16)`
+                  : theme.surfaceSoft,
+                color: form.isDaily ? theme.primarySoft : theme.textMuted,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={form.isDaily}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setDateError("");
+                  setForm((p) => ({
+                    ...p,
+                    isDaily: checked,
+                    startDate: p.startDate || todayStr,
+                    endDate:
+                      p.endDate && p.endDate >= (p.startDate || todayStr)
+                        ? p.endDate
+                        : p.startDate || todayStr,
+                  }));
+                }}
+                style={{ accentColor: theme.primary }}
+              />
+              <span>Daily Schedule</span>
+            </label>
+            <button
+              className="icon-btn"
+              onClick={onClose}
+              aria-label="Close modal"
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 9,
+                border: `1px solid transparent`,
+                background: theme.surfaceSoft,
+                color: theme.textMuted,
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -2770,7 +3317,11 @@ function TaskModal({ task, onClose, onSave }) {
                 setForm((p) => ({ ...p, title: e.target.value }));
                 setError("");
               }}
-              placeholder="e.g. Complete calculus assignment"
+              placeholder={
+                form.isDaily
+                  ? "e.g. Solve 2 DSA problems"
+                  : "e.g. Complete calculus assignment"
+              }
               style={inputStyle}
             />
             {error && (
@@ -2822,18 +3373,63 @@ function TaskModal({ task, onClose, onSave }) {
             </div>
           </div>
 
-          <div>
-            <label style={labelStyle}>Deadline</label>
-            <input
-              type="date"
-              value={form.deadline}
-              min={today()}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, deadline: e.target.value }))
-              }
-              style={inputStyle}
-            />
-          </div>
+          {form.isDaily ? (
+            <div>
+              <div
+                style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}
+              >
+                <div>
+                  <label style={labelStyle}>Starting Date</label>
+                  <input
+                    type="date"
+                    value={form.startDate}
+                    min={task?.startDate && task.startDate < todayStr ? task.startDate : todayStr}
+                    onChange={(e) => {
+                      const nextStart = e.target.value;
+                      setDateError("");
+                      setForm((p) => ({
+                        ...p,
+                        startDate: nextStart,
+                        endDate: p.endDate && p.endDate < nextStart ? nextStart : p.endDate,
+                      }));
+                    }}
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>Ending Date</label>
+                  <input
+                    type="date"
+                    value={form.endDate}
+                    min={form.startDate || todayStr}
+                    onChange={(e) => {
+                      setDateError("");
+                      setForm((p) => ({ ...p, endDate: e.target.value }));
+                    }}
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+              {dateError && (
+                <div style={{ fontSize: 12, color: theme.dangerText, marginTop: 6 }}>
+                  ⚠ {dateError}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div>
+              <label style={labelStyle}>Deadline</label>
+              <input
+                type="date"
+                value={form.deadline}
+                min={task && existingDeadline < todayStr ? existingDeadline : todayStr}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, deadline: e.target.value }))
+                }
+                style={inputStyle}
+              />
+            </div>
+          )}
 
           <div>
             <label style={labelStyle}>Description</label>
@@ -2848,7 +3444,7 @@ function TaskModal({ task, onClose, onSave }) {
             />
           </div>
 
-          {/* Priority preview */}
+          {/* Priority / Schedule preview */}
           <div
             style={{
               padding: "10px 14px",
@@ -2858,6 +3454,7 @@ function TaskModal({ task, onClose, onSave }) {
               display: "flex",
               alignItems: "center",
               gap: 8,
+              flexWrap: "wrap",
             }}
           >
             <div
@@ -2866,6 +3463,7 @@ function TaskModal({ task, onClose, onSave }) {
                 height: 8,
                 borderRadius: "50%",
                 background: theme.priority[form.priority],
+                flexShrink: 0,
               }}
             />
             <span
@@ -2877,6 +3475,11 @@ function TaskModal({ task, onClose, onSave }) {
             >
               {form.priority.charAt(0).toUpperCase() + form.priority.slice(1)}{" "}
               priority &nbsp;·&nbsp; {form.subject}
+              {form.isDaily && scheduleDays > 0
+                ? ` · Daily: ${formatShortDate(form.startDate)} – ${formatShortDate(
+                    form.endDate
+                  )} (${scheduleDays} day${scheduleDays === 1 ? "" : "s"})`
+                : ""}
             </span>
           </div>
 
@@ -2914,9 +3517,531 @@ function TaskModal({ task, onClose, onSave }) {
                 boxShadow: `0 4px 18px rgba(${theme.primaryRgb},0.35)`,
               }}
             >
-              {task ? "Update Task" : "Add Task ✨"}
+              {task
+                ? "Update Task"
+                : form.isDaily
+                ? "Add Daily Task ✨"
+                : "Add Task ✨"}
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Task Detail Modal ("Taskbox") ───────────────────────────────────────────
+function TaskDetailModal({
+  task,
+  focusDate,
+  currentDate,
+  onClose,
+  onToggleComplete,
+  onToggleDismiss,
+  onEdit,
+}) {
+  const { theme, glass } = useTheme();
+  const isDaily = isDailyTask(task);
+  const pc = theme.priority[task.priority] || theme.priority.medium;
+  const targetDate = focusDate || currentDate;
+  const isFutureDate = isDaily && targetDate > currentDate;
+  const isCompletedForTarget = isDaily
+    ? isDailyCompletedOn(task, targetDate)
+    : Boolean(task.completed);
+  const completionCount = isDaily ? getDailyCompletionCount(task) : 0;
+  const totalDays = isDaily ? countInclusiveDays(task.startDate, task.endDate) : 0;
+  const isBeforeStart = isDaily && targetDate < task.startDate;
+  const canToggleDate = !isDaily || (!task.dismissed && !isFutureDate && !isBeforeStart);
+
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  const scheduleStatus = useMemo(() => {
+    if (!isDaily) return task.completed ? "Completed" : "Pending";
+    if (task.dismissed) return "Permanently Dismissed";
+    if (currentDate < task.startDate) return "Upcoming";
+    if (currentDate > task.endDate) return "Schedule Ended";
+    return isDailyCompletedOn(task, currentDate) ? "Completed Today" : "Active Today";
+  }, [isDaily, task, currentDate]);
+
+  const historyDates = useMemo(() => {
+    if (!isDaily) return [];
+    const lastCalendarDate = getDailyLastCalendarDate(task);
+    if (!lastCalendarDate) return [];
+    return enumerateDates(task.startDate, lastCalendarDate, 90);
+  }, [isDaily, task]);
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 520,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        background: theme.overlayBg,
+        animation: "fadeIn 0.16s ease",
+        padding: 16,
+      }}
+    >
+      <div
+        className="asi theme-surface"
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          ...glass,
+          background: theme.modalBg,
+          borderRadius: 22,
+          padding: "26px 28px",
+          width: "100%",
+          maxWidth: 500,
+          maxHeight: "90vh",
+          overflowY: "auto",
+          border: `1px solid ${theme.borderStrong}`,
+          boxShadow: theme.modalShadow,
+        }}
+      >
+        {/* Header with top-right Permanent Dismiss checkbox for daily tasks */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 12,
+            marginBottom: 18,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ flex: 1, minWidth: 180 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+                marginBottom: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              {isDaily ? (
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    padding: "2px 8px",
+                    borderRadius: 6,
+                    background: `rgba(${theme.primaryRgb},0.16)`,
+                    color: theme.primarySoft,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  <Repeat size={11} /> Daily Scheduled Task
+                </span>
+              ) : (
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    padding: "2px 8px",
+                    borderRadius: 6,
+                    background: theme.surfaceSoft,
+                    color: theme.textMuted,
+                  }}
+                >
+                  Study Task
+                </span>
+              )}
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: "2px 8px",
+                  borderRadius: 6,
+                  background: pc + "24",
+                  color: pc,
+                }}
+              >
+                {task.priority}
+              </span>
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  padding: "2px 8px",
+                  borderRadius: 6,
+                  background: theme.surfaceSoft,
+                  color: theme.textMuted,
+                }}
+              >
+                {task.subject}
+              </span>
+            </div>
+            <h2
+              style={{
+                margin: 0,
+                fontSize: 19,
+                fontWeight: 800,
+                color: theme.text,
+                lineHeight: 1.3,
+              }}
+            >
+              {task.title}
+            </h2>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {isDaily && (
+              <label
+                className="daily-checkbox-pill"
+                title="Permanently stop this daily task from repeating while keeping calendar records"
+                style={{
+                  border: `1px solid ${
+                    task.dismissed ? theme.danger : `rgba(${theme.dangerRgb},0.35)`
+                  }`,
+                  background: task.dismissed
+                    ? `rgba(${theme.dangerRgb},0.18)`
+                    : `rgba(${theme.dangerRgb},0.08)`,
+                  color: theme.dangerText,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(task.dismissed)}
+                  onChange={() => onToggleDismiss()}
+                  style={{ accentColor: theme.danger }}
+                />
+                <span>Permanent Dismiss</span>
+              </label>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onClose}
+              aria-label="Close task details"
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 9,
+                border: "1px solid transparent",
+                background: theme.surfaceSoft,
+                color: theme.textMuted,
+                cursor: "pointer",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+
+        {/* Dismissed notice */}
+        {isDaily && task.dismissed && (
+          <div
+            style={{
+              padding: "11px 13px",
+              borderRadius: 11,
+              background: `rgba(${theme.dangerRgb},0.12)`,
+              border: `1px solid rgba(${theme.dangerRgb},0.32)`,
+              color: theme.dangerText,
+              fontSize: 12.5,
+              lineHeight: 1.45,
+              display: "flex",
+              alignItems: "flex-start",
+              gap: 9,
+              marginBottom: 16,
+            }}
+          >
+            <Ban size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+            <div>
+              Permanently dismissed
+              {task.dismissedAt ? ` on ${formatDisplayDate(task.dismissedAt)}` : ""}. This task
+              is removed from your daily Tasks list, and all past records stay saved in the
+              Calendar. Uncheck <strong>Permanent Dismiss</strong> above to restore it.
+            </div>
+          </div>
+        )}
+
+        {/* Description */}
+        <div
+          style={{
+            padding: "13px 15px",
+            borderRadius: 12,
+            background: theme.surfaceSubtle,
+            border: `1px solid ${theme.borderSubtle}`,
+            marginBottom: 16,
+          }}
+        >
+          <div
+            style={{
+              fontSize: 11,
+              fontWeight: 700,
+              color: theme.textFaint,
+              textTransform: "uppercase",
+              letterSpacing: 0.5,
+              marginBottom: 6,
+            }}
+          >
+            Details
+          </div>
+          <div
+            style={{
+              fontSize: 13.5,
+              color: task.description ? theme.textMuted : theme.textFaint,
+              whiteSpace: "pre-wrap",
+              lineHeight: 1.5,
+            }}
+          >
+            {task.description || "No additional description provided."}
+          </div>
+        </div>
+
+        {/* Schedule / Deadline grid */}
+        {isDaily ? (
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(2, 1fr)",
+              gap: 10,
+              marginBottom: 16,
+            }}
+          >
+            {[
+              { label: "Start Date", value: formatDisplayDate(task.startDate) },
+              { label: "End Date", value: formatDisplayDate(task.endDate) },
+              {
+                label: "Times Completed",
+                value: `${completionCount} / ${totalDays} day${totalDays === 1 ? "" : "s"}`,
+              },
+              { label: "Status", value: scheduleStatus },
+            ].map((item) => (
+              <div
+                key={item.label}
+                style={{
+                  padding: "10px 13px",
+                  borderRadius: 11,
+                  background: theme.surfaceSoft,
+                  border: `1px solid ${theme.borderSubtle}`,
+                }}
+              >
+                <div style={{ fontSize: 11, color: theme.textFaint, fontWeight: 600 }}>
+                  {item.label}
+                </div>
+                <div style={{ fontSize: 13.5, color: theme.text, fontWeight: 700, marginTop: 3 }}>
+                  {item.value}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div
+            style={{
+              padding: "10px 13px",
+              borderRadius: 11,
+              background: theme.surfaceSoft,
+              border: `1px solid ${theme.borderSubtle}`,
+              marginBottom: 16,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <span style={{ fontSize: 12.5, color: theme.textSubtle, fontWeight: 600 }}>
+              Deadline
+            </span>
+            <span style={{ fontSize: 13.5, color: theme.text, fontWeight: 700 }}>
+              {formatDisplayDate(extractDateStr(task.deadline))}
+            </span>
+          </div>
+        )}
+
+        {/* Completion checkbox */}
+        <label
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 12,
+            padding: "14px 16px",
+            borderRadius: 13,
+            background: isCompletedForTarget
+              ? "rgba(34,197,94,0.14)"
+              : theme.surfaceSoft,
+            border: `1px solid ${
+              isCompletedForTarget
+                ? "rgba(34,197,94,0.42)"
+                : theme.borderStrong
+            }`,
+            cursor: canToggleDate ? "pointer" : "not-allowed",
+            opacity: canToggleDate ? 1 : 0.65,
+            marginBottom: isDaily && historyDates.length > 0 ? 16 : 20,
+            userSelect: "none",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={isCompletedForTarget}
+            disabled={!canToggleDate}
+            onChange={() => {
+              if (canToggleDate) onToggleComplete(targetDate);
+            }}
+            style={{
+              width: 18,
+              height: 18,
+              accentColor: "#22c55e",
+              cursor: canToggleDate ? "pointer" : "not-allowed",
+              margin: 0,
+              flexShrink: 0,
+            }}
+          />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 14, fontWeight: 700, color: theme.text }}>
+              {isDaily
+                ? `Completed for ${
+                    targetDate === currentDate
+                      ? "Today"
+                      : formatDisplayDate(targetDate)
+                  }`
+                : "Mark task as completed"}
+            </div>
+            <div style={{ fontSize: 12, color: theme.textSubtle, marginTop: 2 }}>
+              {isDaily
+                ? task.dismissed
+                  ? "Uncheck Permanent Dismiss above to update completion records."
+                  : isFutureDate
+                  ? `Appears automatically after 12:00 AM on ${formatDisplayDate(targetDate)}.`
+                  : isBeforeStart
+                  ? `This daily schedule starts on ${formatDisplayDate(task.startDate)}.`
+                  : `Showing ${formatDisplayDate(targetDate)} · Total recorded: ${completionCount} day${
+                      completionCount === 1 ? "" : "s"
+                    }`
+                : isCompletedForTarget
+                ? "Checked off and recorded."
+                : "Check to mark this task done."}
+            </div>
+          </div>
+        </label>
+
+        {/* Daily history dots */}
+        {isDaily && historyDates.length > 0 && (
+          <div style={{ marginBottom: 20 }}>
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 700,
+                color: theme.textFaint,
+                textTransform: "uppercase",
+                letterSpacing: 0.5,
+                marginBottom: 8,
+              }}
+            >
+              Daily Completion Record
+            </div>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 6,
+                maxHeight: 116,
+                overflowY: "auto",
+                padding: 2,
+              }}
+            >
+              {historyDates.map((ds) => {
+                const status = getDailyCalendarStatus(task, ds, currentDate);
+                const dotColor = DAILY_DOT_COLORS[status];
+                return (
+                  <div
+                    key={ds}
+                    title={`${formatDisplayDate(ds)} — ${
+                      status === "completed"
+                        ? "Completed"
+                        : status === "missed"
+                        ? "Not completed"
+                        : "Upcoming"
+                    }`}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      padding: "4px 8px",
+                      borderRadius: 7,
+                      fontSize: 11,
+                      fontWeight: 600,
+                      background: theme.surfaceSubtle,
+                      border: `1px solid ${
+                        ds === targetDate ? theme.primary : theme.borderSubtle
+                      }`,
+                      color: theme.textMuted,
+                    }}
+                  >
+                    <span>{formatShortDate(ds)}</span>
+                    <span
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: "50%",
+                        background: dotColor,
+                        display: "inline-block",
+                      }}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Footer */}
+        <div style={{ display: "flex", gap: 10 }}>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onEdit}
+            style={{
+              flex: 1,
+              padding: "11px",
+              borderRadius: 11,
+              border: `1px solid ${theme.borderStrong}`,
+              background: theme.surfaceSoft,
+              color: theme.text,
+              cursor: "pointer",
+              fontSize: 13.5,
+              fontWeight: 700,
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 6,
+            }}
+          >
+            <Edit3 size={14} /> Edit Task
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="gb"
+            style={{
+              flex: 1,
+              padding: "11px",
+              borderRadius: 11,
+              border: "none",
+              background: theme.btnGrad,
+              color: theme.onPrimary,
+              cursor: "pointer",
+              fontSize: 13.5,
+              fontWeight: 800,
+            }}
+          >
+            Close
+          </button>
         </div>
       </div>
     </div>

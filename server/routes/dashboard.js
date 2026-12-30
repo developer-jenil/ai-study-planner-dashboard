@@ -101,6 +101,64 @@ router.get('/', auth, async (req, res) => {
   }
 });
 
+const DATE_STR_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidDateStr(value) {
+  if (typeof value !== 'string' || !DATE_STR_REGEX.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function normalizeIncomingTasks(rawTasks) {
+  const normalized = [];
+
+  for (const task of rawTasks) {
+    if (!task || typeof task !== 'object') {
+      return { error: 'Each task must be an object' };
+    }
+
+    const next = { ...task };
+    const isDaily = Boolean(next.isDaily);
+    next.isDaily = isDaily;
+
+    if (Array.isArray(next.completedDates)) {
+      next.completedDates = Array.from(new Set(next.completedDates.filter(isValidDateStr))).sort();
+    } else {
+      next.completedDates = [];
+    }
+
+    if (isDaily) {
+      if (!isValidDateStr(next.startDate) || !isValidDateStr(next.endDate)) {
+        return { error: `Daily task "${next.title || 'Untitled'}" requires valid startDate and endDate (YYYY-MM-DD)` };
+      }
+      if (next.endDate < next.startDate) {
+        return { error: `Daily task "${next.title || 'Untitled'}" endDate cannot be before startDate` };
+      }
+      if (!next.deadline) {
+        next.deadline = next.endDate;
+      }
+      next.dismissed = Boolean(next.dismissed);
+      if (next.dismissed) {
+        if (!isValidDateStr(next.dismissedAt)) {
+          return { error: `Dismissed daily task "${next.title || 'Untitled'}" requires a valid dismissedAt (YYYY-MM-DD)` };
+        }
+      } else {
+        delete next.dismissedAt;
+      }
+    } else {
+      next.dismissed = false;
+      delete next.dismissedAt;
+      if (next.startDate && !isValidDateStr(next.startDate)) delete next.startDate;
+      if (next.endDate && !isValidDateStr(next.endDate)) delete next.endDate;
+    }
+
+    normalized.push(next);
+  }
+
+  return { tasks: normalized };
+}
+
 // @route   POST /api/dashboard
 // @desc    Create or update the authenticated user's study planner data
 // @access  Private (Protected by JWT)
@@ -111,13 +169,18 @@ router.post('/', auth, async (req, res) => {
     return res.status(400).json({ msg: 'tasks must be an array' });
   }
 
+  const normalizedResult = normalizeIncomingTasks(tasks || []);
+  if (normalizedResult.error) {
+    return res.status(400).json({ msg: normalizedResult.error });
+  }
+
   try {
     // Find the document by userId and update it, or create a new one if it doesn't exist
     const updatedData = await StudyData.findOneAndUpdate(
       { userId: req.user.id },
       {
         $set: {
-          tasks: tasks || [],
+          tasks: normalizedResult.tasks,
           pomodoroSettings: pomodoroSettings || { workDuration: 1500, breakDuration: 300 }
         }
       },
