@@ -87,16 +87,6 @@ const DAILY_DOT_COLORS = {
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 const PRIORITIES = ["low", "medium", "high"];
-const SUBJECTS = [
-  "Math",
-  "Science",
-  "English",
-  "History",
-  "Programming",
-  "Programming Revision",
-  "Art",
-  "Other",
-];
 const POMODORO_DURATIONS = { work: 25 * 60, break: 5 * 60 };
 
 const ThemeContext = createContext(null);
@@ -519,6 +509,17 @@ export default function App() {
     return tasks.find((t) => getTaskId(t) === detailTaskState.id) || null;
   }, [detailTaskState, tasks]);
 
+  const existingSubjects = useMemo(() => {
+    return Array.from(
+      new Set(
+        tasks
+          .filter(isTaskVisibleOnTasksPage)
+          .map((t) => (typeof t.subject === "string" ? t.subject.trim() : ""))
+          .filter(Boolean)
+      )
+    ).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  }, [tasks]);
+
   const handleLogout = () => {
     sessionStorage.removeItem("token");
     sessionStorage.removeItem("user");
@@ -685,6 +686,7 @@ export default function App() {
           <TaskModal
             task={editTask}
             currentDate={currentDate}
+            existingSubjects={existingSubjects}
             onClose={() => {
               setShowAddModal(false);
               setEditTask(null);
@@ -2097,13 +2099,22 @@ function Tasks({
   const { theme, glass } = useTheme();
   const visibleTasks = tasks.filter(isTaskVisibleOnTasksPage);
   const dynamicSubjects = Array.from(
-    new Set([...SUBJECTS, ...visibleTasks.map((t) => t.subject).filter(Boolean)])
-  ).sort();
+    new Set(
+      visibleTasks
+        .map((t) => (typeof t.subject === "string" ? t.subject.trim() : ""))
+        .filter(Boolean)
+    )
+  ).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  const activeSubjectFilter =
+    filter.subject === "all" || dynamicSubjects.includes(filter.subject)
+      ? filter.subject
+      : "all";
 
   const filtered = visibleTasks.filter((t) => {
     if (filter.priority !== "all" && t.priority !== filter.priority)
       return false;
-    if (filter.subject !== "all" && t.subject !== filter.subject) return false;
+    const taskSubject = typeof t.subject === "string" ? t.subject.trim() : "";
+    if (activeSubjectFilter !== "all" && taskSubject !== activeSubjectFilter) return false;
     const isDone = isTaskCompletedForDate(t, currentDate);
     if (filter.status === "completed" && !isDone) return false;
     if (filter.status === "pending" && isDone) return false;
@@ -2159,7 +2170,7 @@ function Tasks({
         ].map((f) => (
           <select
             key={f.key}
-            value={filter[f.key]}
+            value={f.key === "subject" ? activeSubjectFilter : filter[f.key]}
             onChange={(e) =>
               setFilter((p) => ({ ...p, [f.key]: e.target.value }))
             }
@@ -2490,18 +2501,20 @@ const TaskCard = memo(function TaskCard({
             >
               {task.priority}
             </span>
-            <span
-              style={{
-                padding: "3px 9px",
-                borderRadius: 6,
-                fontSize: 11,
-                background: theme.surfaceSoft,
-                color: theme.textMuted,
-                fontWeight: 600,
-              }}
-            >
-              {task.subject}
-            </span>
+            {task.subject && task.subject.trim() && (
+              <span
+                style={{
+                  padding: "3px 9px",
+                  borderRadius: 6,
+                  fontSize: 11,
+                  background: theme.surfaceSoft,
+                  color: theme.textMuted,
+                  fontWeight: 600,
+                }}
+              >
+                {task.subject.trim()}
+              </span>
+            )}
             {isDaily && (
               <span
                 style={{
@@ -3194,18 +3207,20 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                           </div>
                         )}
                       </div>
-                      <span
-                        style={{
-                          fontSize: 11,
-                          padding: "2px 7px",
-                          borderRadius: 5,
-                          background: theme.surfaceSoft,
-                          color: theme.textMuted,
-                          flexShrink: 0,
-                        }}
-                      >
-                        {t.subject}
-                      </span>
+                      {t.subject && t.subject.trim() && (
+                        <span
+                          style={{
+                            fontSize: 11,
+                            padding: "2px 7px",
+                            borderRadius: 5,
+                            background: theme.surfaceSoft,
+                            color: theme.textMuted,
+                            flexShrink: 0,
+                          }}
+                        >
+                          {t.subject.trim()}
+                        </span>
+                      )}
                       {isDaily ? (
                         <span
                           style={{
@@ -3239,7 +3254,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
 }
 
 // ─── Task Modal ───────────────────────────────────────────────────────────────
-function TaskModal({ task, currentDate, onClose, onSave }) {
+function TaskModal({ task, currentDate, existingSubjects = [], onClose, onSave }) {
   const { theme, glass } = useTheme();
   const todayStr = currentDate || getLocalToday();
   const existingDeadline = extractDateStr(task?.deadline) || todayStr;
@@ -3250,7 +3265,7 @@ function TaskModal({ task, currentDate, onClose, onSave }) {
     title: task?.title || "",
     priority: task?.priority || "medium",
     deadline: existingDeadline,
-    subject: task?.subject || "Other",
+    subject: task?.subject || "",
     description: task?.description || "",
     isDaily: Boolean(task?.isDaily),
     startDate: existingStartDate,
@@ -3288,7 +3303,7 @@ function TaskModal({ task, currentDate, onClose, onSave }) {
       onSave({
         title: form.title.trim(),
         priority: form.priority,
-        subject: form.subject,
+        subject: form.subject.trim(),
         description: form.description,
         isDaily: true,
         startDate: form.startDate,
@@ -3300,7 +3315,7 @@ function TaskModal({ task, currentDate, onClose, onSave }) {
     onSave({
       title: form.title.trim(),
       priority: form.priority,
-      subject: form.subject,
+      subject: form.subject.trim(),
       description: form.description,
       isDaily: false,
       deadline: form.deadline || todayStr,
@@ -3491,19 +3506,21 @@ function TaskModal({ task, currentDate, onClose, onSave }) {
             <div>
               <label style={labelStyle}>Subject</label>
               <input
-                list="subjects-datalist"
+                list={existingSubjects.length > 0 ? "subjects-datalist" : undefined}
                 value={form.subject}
                 onChange={(e) =>
                   setForm((p) => ({ ...p, subject: e.target.value }))
                 }
-                placeholder="e.g. Chemistry, Art"
+                placeholder="Enter subject name"
                 style={inputStyle}
               />
-              <datalist id="subjects-datalist">
-                {SUBJECTS.map((s) => (
-                  <option key={s} value={s} />
-                ))}
-              </datalist>
+              {existingSubjects.length > 0 && (
+                <datalist id="subjects-datalist">
+                  {existingSubjects.map((s) => (
+                    <option key={s} value={s} />
+                  ))}
+                </datalist>
+              )}
             </div>
           </div>
 
@@ -3608,7 +3625,8 @@ function TaskModal({ task, currentDate, onClose, onSave }) {
               }}
             >
               {form.priority.charAt(0).toUpperCase() + form.priority.slice(1)}{" "}
-              priority &nbsp;·&nbsp; {form.subject}
+              priority
+              {form.subject.trim() ? ` · ${form.subject.trim()}` : ""}
               {form.isDaily && scheduleDays > 0
                 ? ` · Daily: ${formatShortDate(form.startDate)} – ${formatShortDate(
                     form.endDate
@@ -3851,18 +3869,20 @@ function TaskDetailModal({
               >
                 {task.priority}
               </span>
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  padding: "2px 8px",
-                  borderRadius: 6,
-                  background: theme.surfaceSoft,
-                  color: theme.textMuted,
-                }}
-              >
-                {task.subject}
-              </span>
+              {task.subject && task.subject.trim() && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    padding: "2px 8px",
+                    borderRadius: 6,
+                    background: theme.surfaceSoft,
+                    color: theme.textMuted,
+                  }}
+                >
+                  {task.subject.trim()}
+                </span>
+              )}
             </div>
             <h2
               style={{
