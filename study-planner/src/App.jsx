@@ -251,6 +251,7 @@ export default function App() {
   const [editTask, setEditTask] = useState(null);
   const [detailTaskState, setDetailTaskState] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(window.innerWidth > 768);
+  const wasDesktopRef = useRef(window.innerWidth > 768);
   const [showPomodoro, setShowPomodoro] = useState(false);
   const [pomodoroSettings, setPomodoroSettings] = useState(POMODORO_DURATIONS);
   const [notifications, setNotifications] = useState([]);
@@ -323,6 +324,19 @@ export default function App() {
     };
     load();
   }, [token]);
+
+  // Auto-adapt sidebar when resizing or zooming across the mobile breakpoint
+  useEffect(() => {
+    const onResize = () => {
+      const isDesktop = window.innerWidth > 768;
+      if (isDesktop !== wasDesktopRef.current) {
+        wasDesktopRef.current = isDesktop;
+        setSidebarOpen(isDesktop);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   // Automatically refresh currentDate right after local midnight (12:00 AM)
   useEffect(() => {
@@ -630,6 +644,7 @@ export default function App() {
               className="app-main"
               style={{
                 flex: 1,
+                minWidth: 0,
                 marginLeft: sidebarOpen ? 248 : 74,
                 transition: "margin-left 0.24s cubic-bezier(.22,1,.36,1)",
                 position: "relative",
@@ -648,7 +663,7 @@ export default function App() {
                 user={user}
                 onLogout={handleLogout}
               />
-              <div className="main-content-container" style={{ padding: "28px 28px 48px", maxWidth: 1400 }}>
+              <div className="main-content-container" style={{ padding: "28px 28px 48px", maxWidth: 1400, width: "100%", minWidth: 0 }}>
                 {page === "dashboard" && (
                   <Dashboard
                     tasks={tasks}
@@ -1112,14 +1127,17 @@ function Navbar({ page, currentDate, notifications, setNotifications, setShowAdd
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
+        gap: 10,
         borderBottom: `1px solid ${theme.borderSubtle}`,
         position: "sticky",
         top: 0,
         zIndex: 60,
         background: theme.navbarBg,
+        width: "100%",
+        minWidth: 0,
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
         <button
           className="menu-toggle-btn"
           onClick={() => setSidebarOpen((p) => !p)}
@@ -1167,7 +1185,7 @@ function Navbar({ page, currentDate, notifications, setNotifications, setShowAdd
         </div>
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
         {/* Single-click theme switcher (directly left of notification button) */}
         <ThemeSwitcher />
 
@@ -1214,7 +1232,7 @@ function Navbar({ page, currentDate, notifications, setNotifications, setShowAdd
                 position: "absolute",
                 top: 48,
                 right: 0,
-                width: 290,
+                width: "min(290px, calc(100vw - 24px))",
                 ...glass,
                 background: theme.modalBg,
                 borderRadius: 14,
@@ -1553,6 +1571,8 @@ function Dashboard({ tasks, currentDate, setPage, onOpenTask }) {
               padding: "20px 22px",
               borderTop: `2px solid ${s.color}66`,
               cursor: "default",
+              minWidth: 0,
+              overflow: "hidden",
             }}
           >
             <div
@@ -1560,9 +1580,10 @@ function Dashboard({ tasks, currentDate, setPage, onOpenTask }) {
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "flex-start",
+                gap: 8,
               }}
             >
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div
                   style={{
                     fontSize: 12.5,
@@ -1605,6 +1626,7 @@ function Dashboard({ tasks, currentDate, setPage, onOpenTask }) {
                   alignItems: "center",
                   justifyContent: "center",
                   fontSize: 22,
+                  flexShrink: 0,
                 }}
               >
                 {s.icon}
@@ -2132,6 +2154,8 @@ function Tasks({
     padding: "7px 13px",
     fontSize: 13,
     cursor: "pointer",
+    maxWidth: "100%",
+    minWidth: 0,
   };
 
   return (
@@ -2349,6 +2373,7 @@ const TaskCard = memo(function TaskCard({
         overflow: "hidden",
         display: "flex",
         flexDirection: "column",
+        minWidth: 0,
       }}
     >
       {/* Left priority strip */}
@@ -2364,7 +2389,7 @@ const TaskCard = memo(function TaskCard({
         }}
       />
 
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 12, flex: 1 }}>
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 12, flex: 1, minWidth: 0 }}>
         {/* Checkbox */}
         <button
           type="button"
@@ -2419,6 +2444,7 @@ const TaskCard = memo(function TaskCard({
               textDecoration: isDisplayCompleted ? "line-through" : "none",
               color: isDisplayCompleted ? theme.textFaint : theme.text,
               lineHeight: 1.4,
+              overflowWrap: "anywhere",
             }}
           >
             {task.title}
@@ -2431,6 +2457,7 @@ const TaskCard = memo(function TaskCard({
                 marginBottom: 8,
                 whiteSpace: "pre-wrap",
                 lineHeight: 1.4,
+                overflowWrap: "anywhere",
                 display: "-webkit-box",
                 WebkitLineClamp: 3,
                 WebkitBoxOrient: "vertical",
@@ -2467,6 +2494,7 @@ const TaskCard = memo(function TaskCard({
               <span
                 style={{
                   whiteSpace: "pre-wrap",
+                  overflowWrap: "anywhere",
                   display: "-webkit-box",
                   WebkitLineClamp: 2,
                   WebkitBoxOrient: "vertical",
@@ -2560,7 +2588,7 @@ const TaskCard = memo(function TaskCard({
       <div
         style={{
           display: isDaily ? "grid" : "flex",
-          gridTemplateColumns: isDaily ? "1fr auto 1fr" : undefined,
+          gridTemplateColumns: isDaily ? "minmax(0, 1fr) auto minmax(0, 1fr)" : undefined,
           alignItems: "center",
           justifyContent: isDaily ? undefined : "space-between",
           gap: 8,
@@ -2720,16 +2748,17 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
   return (
     <div
       className="afu s1"
-      style={{ display: "flex", flexDirection: "column", gap: 16 }}
+      style={{ display: "flex", flexDirection: "column", gap: 16, width: "100%", minWidth: 0 }}
     >
-      <div className="theme-surface" style={{ ...glass, borderRadius: 18, padding: 26 }}>
+      <div className="theme-surface calendar-card" style={{ ...glass, borderRadius: 18 }}>
         {/* Header */}
         <div
           style={{
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            marginBottom: 24,
+            gap: 8,
+            marginBottom: 20,
           }}
         >
           <button
@@ -2747,6 +2776,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
+              flexShrink: 0,
             }}
           >
             <ChevronLeft size={18} />
@@ -2756,6 +2786,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
               margin: 0,
               fontSize: 19,
               fontWeight: 800,
+              textAlign: "center",
               background: theme.brandGrad,
               WebkitBackgroundClip: "text",
               WebkitTextFillColor: "transparent",
@@ -2781,6 +2812,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
+              flexShrink: 0,
             }}
           >
             <ChevronRight size={18} />
@@ -2788,13 +2820,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
         </div>
 
         {/* Day headers */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(7,1fr)",
-            marginBottom: 6,
-          }}
-        >
+        <div className="calendar-day-headers">
           {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => (
             <div
               key={d}
@@ -2805,6 +2831,8 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                 fontWeight: 700,
                 padding: "8px 0",
                 letterSpacing: 0.4,
+                minWidth: 0,
+                overflow: "hidden",
               }}
             >
               {d}
@@ -2813,15 +2841,9 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
         </div>
 
         {/* Grid */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(7,1fr)",
-            gap: 5,
-          }}
-        >
+        <div className="calendar-grid">
           {cells.map((day, i) => {
-            if (!day) return <div key={i} />;
+            if (!day) return <div key={i} style={{ minWidth: 0 }} />;
             const { ds, dayTasks } = getDay(day);
             const isToday = ds === todayStr;
             const isSelected = selectedDay === ds;
@@ -2832,6 +2854,8 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                 onClick={() => setSelectedDay(isSelected ? null : ds)}
                 style={{
                   minHeight: 80,
+                  minWidth: 0,
+                  overflow: "hidden",
                   borderRadius: 12,
                   padding: "8px 7px",
                   background: isToday
@@ -2861,9 +2885,9 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                 >
                   {day}
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, width: "100%" }}>
                   {/* Desktop Title indicators */}
-                  <div className="calendar-task-titles" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <div className="calendar-task-titles" style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, width: "100%" }}>
                     {dayTasks.slice(0, 2).map((t) => {
                       const isDaily = isDailyTask(t);
                       const dailyStatus = isDaily ? getDailyCalendarStatus(t, ds, todayStr) : null;
@@ -2895,10 +2919,13 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                             justifyContent: "space-between",
                             gap: 4,
                             minWidth: 0,
+                            maxWidth: "100%",
+                            overflow: "hidden",
                           }}
                         >
                           <span
                             style={{
+                              flex: 1,
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
@@ -3074,6 +3101,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                         background: theme.surfaceSubtle,
                         marginBottom: 7,
                         border: `1px solid ${theme.borderSubtle}`,
+                        minWidth: 0,
                       }}
                     >
                       <div
@@ -3101,6 +3129,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                               fontWeight: 600,
                               textDecoration: isDone ? "line-through" : "none",
                               color: isDone ? theme.textFaint : theme.text,
+                              overflowWrap: "anywhere",
                             }}
                           >
                             {t.title}
@@ -3170,6 +3199,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                               marginTop: 4,
                               whiteSpace: "pre-wrap",
                               lineHeight: 1.4,
+                              overflowWrap: "anywhere",
                             }}
                           >
                             {t.description}
@@ -3196,6 +3226,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                               }`,
                               lineHeight: 1.35,
                               whiteSpace: "pre-wrap",
+                              overflowWrap: "anywhere",
                               maxWidth: "100%",
                             }}
                           >
@@ -3480,9 +3511,7 @@ function TaskModal({ task, currentDate, existingSubjects = [], onClose, onSave }
             )}
           </div>
 
-          <div
-            style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}
-          >
+          <div className="modal-two-col">
             <div>
               <label style={labelStyle}>Priority</label>
               <select
@@ -3526,9 +3555,7 @@ function TaskModal({ task, currentDate, existingSubjects = [], onClose, onSave }
 
           {form.isDaily ? (
             <div>
-              <div
-                style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}
-              >
+              <div className="modal-two-col">
                 <div>
                   <label style={labelStyle}>Starting Date</label>
                   <input
@@ -3817,7 +3844,7 @@ function TaskDetailModal({
             flexWrap: "wrap",
           }}
         >
-          <div style={{ flex: 1, minWidth: 180 }}>
+          <div style={{ flex: "1 1 180px", minWidth: 0 }}>
             <div
               style={{
                 display: "flex",
@@ -3891,6 +3918,7 @@ function TaskDetailModal({
                 fontWeight: 800,
                 color: theme.text,
                 lineHeight: 1.3,
+                overflowWrap: "anywhere",
               }}
             >
               {task.title}
@@ -4036,6 +4064,7 @@ function TaskDetailModal({
               fontSize: 13.5,
               color: task.description ? theme.textMuted : theme.textFaint,
               whiteSpace: "pre-wrap",
+              overflowWrap: "anywhere",
               lineHeight: 1.5,
             }}
           >
@@ -4046,9 +4075,8 @@ function TaskDetailModal({
         {/* Schedule / Deadline grid */}
         {isDaily ? (
           <div
+            className="modal-two-col"
             style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(2, 1fr)",
               gap: 10,
               marginBottom: 16,
             }}
@@ -4834,7 +4862,7 @@ function PomodoroModal({ durations, onSaveDurations, onClose }) {
                 );
               })}
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 10 }}>
+            <div className="modal-two-col" style={{ gap: 10, marginBottom: 10 }}>
               <div>
                 <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: theme.textSubtle, marginBottom: 4 }}>
                   Focus (min)
