@@ -122,6 +122,26 @@ function normalizeIncomingTasks(rawTasks) {
     const isDaily = Boolean(next.isDaily);
     next.isDaily = isDaily;
 
+    if (next.note !== undefined && next.note !== null) {
+      if (typeof next.note !== 'string') {
+        return { error: `Note for "${next.title || 'Untitled'}" must be a string` };
+      }
+      next.note = next.note.trim();
+    }
+
+    if (next.dailyNotes !== undefined && next.dailyNotes !== null) {
+      if (typeof next.dailyNotes !== 'object' || Array.isArray(next.dailyNotes)) {
+        return { error: `Daily notes for "${next.title || 'Untitled'}" must be an object mapping YYYY-MM-DD to text` };
+      }
+      const cleanNotes = {};
+      for (const [dateKey, val] of Object.entries(next.dailyNotes)) {
+        if (!isValidDateStr(dateKey) || typeof val !== 'string') continue;
+        const trimmed = val.trim();
+        if (trimmed) cleanNotes[dateKey] = trimmed;
+      }
+      next.dailyNotes = cleanNotes;
+    }
+
     if (Array.isArray(next.completedDates)) {
       next.completedDates = Array.from(new Set(next.completedDates.filter(isValidDateStr))).sort();
     } else {

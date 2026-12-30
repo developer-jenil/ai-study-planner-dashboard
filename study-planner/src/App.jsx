@@ -41,6 +41,7 @@ import {
   Terminal,
   Repeat,
   Ban,
+  StickyNote,
 } from "lucide-react";
 import {
   THEMES,
@@ -61,6 +62,7 @@ import {
   getDailyLastCalendarDate,
   isDailyActiveOn,
   isTaskVisibleOnTasksPage,
+  isIncludedInDailyProgress,
   isTaskCompletedForDate,
   isTaskOverdue,
   getDailyCalendarStatus,
@@ -72,6 +74,9 @@ import {
   formatShortDate,
   diffDays,
   getTasksForCalendarDate,
+  getTaskNote,
+  getDailyNoteCount,
+  buildTaskNotePatch,
 } from "./dailyTaskUtils";
 
 const DAILY_DOT_COLORS = {
@@ -250,6 +255,7 @@ function generateStudyPlan(tasks, todayStr = getLocalToday()) {
 export default function App() {
   const [page, setPage] = useState("dashboard");
   const [tasks, setTasks] = useState([]);
+  const tasksRef = useRef([]);
   const [currentDate, setCurrentDate] = useState(() => getLocalToday());
   const [showAddModal, setShowAddModal] = useState(false);
   const [editTask, setEditTask] = useState(null);
@@ -309,7 +315,9 @@ export default function App() {
         });
         if (!res.ok) throw new Error("Failed to fetch dashboard");
         const data = await res.json();
-        setTasks(data.tasks || []);
+        const loadedTasks = data.tasks || [];
+        tasksRef.current = loadedTasks;
+        setTasks(loadedTasks);
         const ps = data.pomodoroSettings;
         if (ps && typeof ps.workDuration === "number" && typeof ps.breakDuration === "number") {
           setPomodoroSettings({
@@ -319,6 +327,7 @@ export default function App() {
         }
       } catch (e) {
         console.error("Could not load tasks from server", e);
+        tasksRef.current = [];
         setTasks([]);
       }
     };
@@ -422,11 +431,14 @@ export default function App() {
       ...t,
       id: Date.now().toString(),
       completed: false,
+      note: "",
+      dailyNotes: t.isDaily ? {} : undefined,
       completedDates: t.isDaily ? [] : undefined,
       dismissed: false,
       createdAt: Date.now(),
     };
-    const updated = [local, ...tasks];
+    const updated = [local, ...tasksRef.current];
+    tasksRef.current = updated;
     setTasks(updated);
     await syncDashboard(updated);
     return local;
@@ -434,40 +446,60 @@ export default function App() {
 
   const updateTask = async (id, u) => {
     const targetId = String(id || "");
-    const updated = tasks.map((t) =>
+    const updated = tasksRef.current.map((t) =>
       getTaskId(t) === targetId ? { ...t, ...u } : t
     );
+    tasksRef.current = updated;
     setTasks(updated);
     await syncDashboard(updated);
   };
 
   const deleteTask = async (id) => {
     const targetId = String(id || "");
-    const updated = tasks.filter((t) => getTaskId(t) !== targetId);
+    const updated = tasksRef.current.filter((t) => getTaskId(t) !== targetId);
+    tasksRef.current = updated;
     setTasks(updated);
     setDetailTaskState((prev) => (prev && prev.id === targetId ? null : prev));
     await syncDashboard(updated);
   };
 
-  const toggleTask = async (id, dateStr = currentDate) => {
+  const toggleTask = async (id, dateStr = currentDate, options = {}) => {
     const targetId = String(id || "");
-    const t = tasks.find((x) => getTaskId(x) === targetId);
+    const t = tasksRef.current.find((x) => getTaskId(x) === targetId);
     if (!t) return;
+    let isNowCompleted = false;
     if (isDailyTask(t)) {
       const patch = buildDailyTogglePatch(t, dateStr, currentDate);
+      isNowCompleted = !isDailyCompletedOn(t, dateStr);
       await updateTask(targetId, patch);
-      return;
+    } else {
+      isNowCompleted = !t.completed;
+      await updateTask(targetId, {
+        completed: isNowCompleted,
+        completedAt: isNowCompleted ? new Date().toISOString() : null
+      });
     }
-    const isCompleted = !t.completed;
-    await updateTask(targetId, {
-      completed: isCompleted,
-      completedAt: isCompleted ? new Date().toISOString() : null
-    });
+    if (options.openNote) {
+      setDetailTaskState({
+        id: targetId,
+        focusDate: dateStr,
+        notePrompt: isNowCompleted ? "completed" : "incomplete",
+        openSeq: Date.now(),
+      });
+    }
+  };
+
+  const saveTaskNote = async (id, dateStr, noteText) => {
+    const targetId = String(id || "");
+    const t = tasksRef.current.find((x) => getTaskId(x) === targetId);
+    if (!t) return;
+    const patch = buildTaskNotePatch(t, dateStr, noteText);
+    await updateTask(targetId, patch);
   };
 
   const toggleDismissDailyTask = async (id) => {
     const targetId = String(id || "");
-    const t = tasks.find((x) => getTaskId(x) === targetId);
+    const t = tasksRef.current.find((x) => getTaskId(x) === targetId);
     if (!t || !isDailyTask(t)) return;
     const nextDismissed = !t.dismissed;
     await updateTask(targetId, {
@@ -479,7 +511,7 @@ export default function App() {
   const openTaskDetail = useCallback((task, focusDate) => {
     const id = getTaskId(task);
     if (!id) return;
-    setDetailTaskState({ id, focusDate: focusDate || currentDate });
+    setDetailTaskState({ id, focusDate: focusDate || currentDate, openSeq: Date.now() });
   }, [currentDate]);
 
   const activeDetailTask = useMemo(() => {
@@ -492,6 +524,7 @@ export default function App() {
     sessionStorage.removeItem("user");
     setToken("");
     setUser(null);
+    tasksRef.current = [];
     setTasks([]);
     setDetailTaskState(null);
     setPomodoroSettings(POMODORO_DURATIONS);
@@ -666,11 +699,16 @@ export default function App() {
 
         {activeDetailTask && token && (
           <TaskDetailModal
+            key={`${getTaskId(activeDetailTask)}:${detailTaskState?.focusDate || currentDate}:${detailTaskState?.openSeq || 0}`}
             task={activeDetailTask}
             focusDate={detailTaskState?.focusDate || currentDate}
             currentDate={currentDate}
+            notePrompt={detailTaskState?.notePrompt || null}
             onClose={() => setDetailTaskState(null)}
             onToggleComplete={(dateStr) => toggleTask(getTaskId(activeDetailTask), dateStr)}
+            onSaveNote={(dateStr, noteText) =>
+              saveTaskNote(getTaskId(activeDetailTask), dateStr, noteText)
+            }
             onToggleDismiss={() => toggleDismissDailyTask(getTaskId(activeDetailTask))}
             onEdit={() => {
               setEditTask(activeDetailTask);
@@ -712,7 +750,9 @@ function Sidebar({
   const visibleTasks = tasks.filter(isTaskVisibleOnTasksPage);
   const done = visibleTasks.filter((t) => isTaskCompletedForDate(t, currentDate)).length;
   const pending = visibleTasks.length - done;
-  const pct = visibleTasks.length ? Math.round((done / visibleTasks.length) * 100) : 0;
+  const dailyTasks = visibleTasks.filter((t) => isIncludedInDailyProgress(t, currentDate));
+  const dailyDone = dailyTasks.filter((t) => isTaskCompletedForDate(t, currentDate)).length;
+  const dailyPct = dailyTasks.length ? Math.round((dailyDone / dailyTasks.length) * 100) : 0;
 
   return (
     <aside
@@ -959,10 +999,10 @@ function Sidebar({
               }}
             >
               <span style={{ fontSize: 26, fontWeight: 800, color: theme.primarySoft }}>
-                {done}
+                {dailyDone}
               </span>
               <span style={{ fontSize: 14, color: theme.textFaint }}>
-                / {visibleTasks.length} tasks
+                / {dailyTasks.length} tasks
               </span>
             </div>
             <div
@@ -976,7 +1016,7 @@ function Sidebar({
               <div
                 style={{
                   height: "100%",
-                  width: `${pct}%`,
+                  width: `${dailyPct}%`,
                   background: theme.progressGrad,
                   transition: "width .6s ease",
                   borderRadius: 999,
@@ -991,7 +1031,7 @@ function Sidebar({
                 textAlign: "right",
               }}
             >
-              {pct}% complete
+              {dailyPct}% complete
             </div>
           </div>
         </div>
@@ -2263,6 +2303,8 @@ const TaskCard = memo(function TaskCard({
   const isDisplayCompleted = isDaily ? (isEnded || isCompletedToday) : isCompletedToday;
   const completionCount = isDaily ? getDailyCompletionCount(task) : 0;
   const totalScheduledDays = isDaily ? countInclusiveDays(task.startDate, task.endDate) : 0;
+  const currentNote = getTaskNote(task, currentDate);
+  const dailyNoteCount = isDaily ? getDailyNoteCount(task) : 0;
   const dueDateStr = !isDaily ? extractDateStr(task.deadline) : "";
   const daysLeft = !isDaily && dueDateStr ? diffDays(currentDate, dueDateStr) : 0;
   const isOverdue = !isDaily && Boolean(dueDateStr) && daysLeft < 0 && !isCompletedToday;
@@ -2318,7 +2360,7 @@ const TaskCard = memo(function TaskCard({
           disabled={!canToggleToday}
           onClick={(e) => {
             e.stopPropagation();
-            if (canToggleToday) toggleTask(taskId, currentDate);
+            if (canToggleToday) toggleTask(taskId, currentDate, { openNote: true });
           }}
           title={
             isBeforeStart
@@ -2387,6 +2429,47 @@ const TaskCard = memo(function TaskCard({
               {task.description}
             </div>
           )}
+          {currentNote && (
+            <div
+              title={currentNote}
+              style={{
+                fontSize: 11.5,
+                color: isCompletedToday ? theme.statColors.completed : theme.textMuted,
+                background: isCompletedToday
+                  ? "rgba(34,197,94,0.10)"
+                  : `rgba(${theme.primaryRgb},0.08)`,
+                border: `1px solid ${
+                  isCompletedToday
+                    ? "rgba(34,197,94,0.28)"
+                    : `rgba(${theme.primaryRgb},0.22)`
+                }`,
+                borderRadius: 7,
+                padding: "5px 8px",
+                marginBottom: 8,
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 6,
+                lineHeight: 1.35,
+              }}
+            >
+              <StickyNote size={12} style={{ flexShrink: 0, marginTop: 2 }} />
+              <span
+                style={{
+                  whiteSpace: "pre-wrap",
+                  display: "-webkit-box",
+                  WebkitLineClamp: 2,
+                  WebkitBoxOrient: "vertical",
+                  overflow: "hidden",
+                  minWidth: 0,
+                }}
+              >
+                <strong style={{ fontWeight: 700 }}>
+                  {isCompletedToday ? "Learned: " : "Note: "}
+                </strong>
+                {currentNote}
+              </span>
+            </div>
+          )}
           <div
             style={{
               display: "flex",
@@ -2435,6 +2518,25 @@ const TaskCard = memo(function TaskCard({
               >
                 <Repeat size={10} />
                 Daily · {formatShortDate(task.startDate)}–{formatShortDate(task.endDate)}
+              </span>
+            )}
+            {isDaily && dailyNoteCount > (currentNote ? 1 : 0) && (
+              <span
+                title={`This daily task has ${dailyNoteCount} saved note${dailyNoteCount === 1 ? "" : "s"}`}
+                style={{
+                  padding: "3px 8px",
+                  borderRadius: 6,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  background: theme.surfaceSoft,
+                  color: theme.textMuted,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                <StickyNote size={10} />
+                {dailyNoteCount} note{dailyNoteCount === 1 ? "" : "s"}
               </span>
             )}
           </div>
@@ -2940,6 +3042,7 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                   const dailyDotColor = isDaily ? DAILY_DOT_COLORS[dailyStatus] : null;
                   const isDone = isDaily ? dailyStatus === "completed" : Boolean(t.completed);
                   const pc = theme.priority[t.priority] || theme.priority.medium;
+                  const dayNote = getTaskNote(t, selectedDay);
                   return (
                     <button
                       type="button"
@@ -3057,6 +3160,37 @@ function CalendarPage({ tasks, currentDate, onOpenTask }) {
                             }}
                           >
                             {t.description}
+                          </div>
+                        )}
+                        {dayNote && (
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              color: isDone ? theme.statColors.completed : theme.textMuted,
+                              marginTop: 5,
+                              display: "inline-flex",
+                              alignItems: "flex-start",
+                              gap: 5,
+                              padding: "3px 8px",
+                              borderRadius: 6,
+                              background: isDone
+                                ? "rgba(34,197,94,0.10)"
+                                : `rgba(${theme.primaryRgb},0.08)`,
+                              border: `1px solid ${
+                                isDone
+                                  ? "rgba(34,197,94,0.25)"
+                                  : `rgba(${theme.primaryRgb},0.20)`
+                              }`,
+                              lineHeight: 1.35,
+                              whiteSpace: "pre-wrap",
+                              maxWidth: "100%",
+                            }}
+                          >
+                            <StickyNote size={11} style={{ flexShrink: 0, marginTop: 2 }} />
+                            <span>
+                              <strong>{isDone ? "Learned: " : "Note: "}</strong>
+                              {dayNote}
+                            </span>
                           </div>
                         )}
                       </div>
@@ -3535,8 +3669,10 @@ function TaskDetailModal({
   task,
   focusDate,
   currentDate,
+  notePrompt,
   onClose,
   onToggleComplete,
+  onSaveNote,
   onToggleDismiss,
   onEdit,
 }) {
@@ -3553,6 +3689,18 @@ function TaskDetailModal({
   const isBeforeStart = isDaily && targetDate < task.startDate;
   const canToggleDate = !isDaily || (!task.dismissed && !isFutureDate && !isBeforeStart);
 
+  const savedNote = getTaskNote(task, targetDate);
+  const [noteEnabled, setNoteEnabled] = useState(
+    () => Boolean(savedNote) || Boolean(notePrompt)
+  );
+  const [noteDraft, setNoteDraft] = useState(() => savedNote);
+  const [noteSavedFlash, setNoteSavedFlash] = useState(false);
+  const noteInputRef = useRef(null);
+  const noteSavedTimerRef = useRef(null);
+
+  const effectiveNoteValue = noteEnabled ? noteDraft.trim() : "";
+  const isNoteDirty = effectiveNoteValue !== savedNote.trim();
+
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key === "Escape") onClose();
@@ -3560,6 +3708,39 @@ function TaskDetailModal({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
+
+  useEffect(() => {
+    if (notePrompt && noteInputRef.current) {
+      noteInputRef.current.focus();
+    }
+  }, [notePrompt]);
+
+  useEffect(() => {
+    return () => {
+      if (noteSavedTimerRef.current) clearTimeout(noteSavedTimerRef.current);
+    };
+  }, []);
+
+  const handleSaveNote = async (overrideValue) => {
+    if (!onSaveNote) return;
+    const valueToSave =
+      overrideValue !== undefined ? overrideValue : effectiveNoteValue;
+    await onSaveNote(targetDate, valueToSave);
+    setNoteDraft(valueToSave);
+    if (!valueToSave) {
+      setNoteEnabled(false);
+    }
+    setNoteSavedFlash(true);
+    if (noteSavedTimerRef.current) clearTimeout(noteSavedTimerRef.current);
+    noteSavedTimerRef.current = setTimeout(() => setNoteSavedFlash(false), 2000);
+  };
+
+  const handlePrimaryClose = async () => {
+    if (isNoteDirty) {
+      await handleSaveNote();
+    }
+    onClose();
+  };
 
   const scheduleStatus = useMemo(() => {
     if (!isDaily) return task.completed ? "Completed" : "Pending";
@@ -3744,6 +3925,43 @@ function TaskDetailModal({
           </div>
         </div>
 
+        {/* Post-toggle note prompt banner */}
+        {notePrompt && (
+          <div
+            style={{
+              padding: "10px 13px",
+              borderRadius: 11,
+              background:
+                notePrompt === "completed"
+                  ? "rgba(34,197,94,0.12)"
+                  : `rgba(${theme.primaryRgb},0.10)`,
+              border: `1px solid ${
+                notePrompt === "completed"
+                  ? "rgba(34,197,94,0.34)"
+                  : `rgba(${theme.primaryRgb},0.30)`
+              }`,
+              color:
+                notePrompt === "completed"
+                  ? theme.statColors.completed
+                  : theme.primarySoft,
+              fontSize: 12.5,
+              fontWeight: 600,
+              lineHeight: 1.4,
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              marginBottom: 16,
+            }}
+          >
+            <StickyNote size={15} style={{ flexShrink: 0 }} />
+            <span>
+              {notePrompt === "completed"
+                ? "Marked complete! Add a note below about what you learned, or click Close to skip."
+                : "Marked incomplete. You can add a note below about why it wasn't completed."}
+            </span>
+          </div>
+        )}
+
         {/* Dismissed notice */}
         {isDaily && task.dismissed && (
           <div
@@ -3882,7 +4100,7 @@ function TaskDetailModal({
             }`,
             cursor: canToggleDate ? "pointer" : "not-allowed",
             opacity: canToggleDate ? 1 : 0.65,
-            marginBottom: isDaily && historyDates.length > 0 ? 16 : 20,
+            marginBottom: 14,
             userSelect: "none",
           }}
         >
@@ -3930,6 +4148,258 @@ function TaskDetailModal({
           </div>
         </label>
 
+        {/* Task Note Checkbox & Editor */}
+        <div
+          style={{
+            borderRadius: 13,
+            background: noteEnabled
+              ? isCompletedForTarget
+                ? "rgba(34,197,94,0.08)"
+                : `rgba(${theme.primaryRgb},0.07)`
+              : theme.surfaceSubtle,
+            border: `1px solid ${
+              noteEnabled
+                ? isCompletedForTarget
+                  ? "rgba(34,197,94,0.34)"
+                  : `rgba(${theme.primaryRgb},0.32)`
+                : theme.borderStrong
+            }`,
+            padding: "13px 16px",
+            marginBottom: isDaily && historyDates.length > 0 ? 16 : 20,
+            transition: "border-color 0.16s ease, background-color 0.16s ease",
+          }}
+        >
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+              cursor: "pointer",
+              userSelect: "none",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={noteEnabled}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setNoteEnabled(checked);
+                setNoteSavedFlash(false);
+                if (checked) {
+                  setTimeout(() => noteInputRef.current?.focus(), 0);
+                }
+              }}
+              style={{
+                width: 17,
+                height: 17,
+                accentColor: isCompletedForTarget ? "#22c55e" : theme.primary,
+                cursor: "pointer",
+                margin: 0,
+                flexShrink: 0,
+              }}
+            />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: 13.5,
+                  fontWeight: 700,
+                  color: theme.text,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  flexWrap: "wrap",
+                }}
+              >
+                <StickyNote
+                  size={14}
+                  color={
+                    isCompletedForTarget
+                      ? theme.statColors.completed
+                      : theme.primarySoft
+                  }
+                />
+                <span>
+                  {isDaily
+                    ? `Add note for ${
+                        targetDate === currentDate
+                          ? "Today"
+                          : formatDisplayDate(targetDate)
+                      }`
+                    : "Add note"}
+                </span>
+              </div>
+              <div style={{ fontSize: 12, color: theme.textSubtle, marginTop: 2 }}>
+                {isCompletedForTarget
+                  ? "Write what you learned or key takeaways from this task."
+                  : "Write the reason it wasn't completed, blockers, or notes."}
+              </div>
+            </div>
+          </label>
+
+          {noteEnabled ? (
+            <div style={{ marginTop: 12 }}>
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 700,
+                  color: isCompletedForTarget
+                    ? theme.statColors.completed
+                    : theme.primarySoft,
+                  textTransform: "uppercase",
+                  letterSpacing: 0.5,
+                  marginBottom: 6,
+                }}
+              >
+                {isCompletedForTarget
+                  ? "What I learned"
+                  : "Reason not completed / Notes"}
+              </div>
+              <textarea
+                ref={noteInputRef}
+                value={noteDraft}
+                onChange={(e) => {
+                  setNoteDraft(e.target.value);
+                  setNoteSavedFlash(false);
+                }}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && isNoteDirty) {
+                    e.preventDefault();
+                    handleSaveNote();
+                  }
+                }}
+                rows={3}
+                placeholder={
+                  isCompletedForTarget
+                    ? "e.g. Understood recursion base cases and memoization; solved 3 practice problems..."
+                    : "e.g. Ran out of time due to exam prep; will finish sections 2–3 tomorrow..."
+                }
+                style={{
+                  width: "100%",
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  border: `1px solid ${theme.borderStrong}`,
+                  background: theme.surfaceSoft,
+                  color: theme.text,
+                  fontSize: 13.5,
+                  lineHeight: 1.45,
+                  resize: "vertical",
+                  fontFamily: "inherit",
+                  boxSizing: "border-box",
+                }}
+              />
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  marginTop: 9,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    color: noteSavedFlash
+                      ? theme.statColors.completed
+                      : isNoteDirty
+                      ? theme.statColors.pending
+                      : theme.textFaint,
+                  }}
+                >
+                  {noteSavedFlash
+                    ? "✓ Note saved"
+                    : isNoteDirty
+                    ? "Unsaved changes"
+                    : savedNote
+                    ? "Saved"
+                    : "Optional · Ctrl+Enter to save"}
+                </span>
+                <button
+                  type="button"
+                  disabled={!isNoteDirty}
+                  onClick={() => handleSaveNote()}
+                  style={{
+                    padding: "7px 14px",
+                    borderRadius: 9,
+                    border: "none",
+                    background: isNoteDirty
+                      ? isCompletedForTarget
+                        ? "#16a34a"
+                        : theme.btnGrad
+                      : theme.surfaceStrong,
+                    color: isNoteDirty
+                      ? isCompletedForTarget
+                        ? "#ffffff"
+                        : theme.onPrimary
+                      : theme.textFaint,
+                    cursor: isNoteDirty ? "pointer" : "not-allowed",
+                    fontSize: 12.5,
+                    fontWeight: 700,
+                  }}
+                >
+                  Save Note
+                </button>
+              </div>
+            </div>
+          ) : savedNote ? (
+            <div
+              style={{
+                marginTop: 10,
+                paddingTop: 10,
+                borderTop: `1px solid ${theme.borderSubtle}`,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <span style={{ fontSize: 12, color: theme.dangerText }}>
+                Unchecked — your saved note will be removed on save.
+              </span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNoteEnabled(true);
+                    setNoteDraft(savedNote);
+                  }}
+                  style={{
+                    padding: "5px 10px",
+                    borderRadius: 8,
+                    border: `1px solid ${theme.borderStrong}`,
+                    background: theme.surfaceSoft,
+                    color: theme.text,
+                    cursor: "pointer",
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  Keep Note
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSaveNote("")}
+                  style={{
+                    padding: "5px 10px",
+                    borderRadius: 8,
+                    border: "none",
+                    background: `rgba(${theme.dangerRgb},0.18)`,
+                    color: theme.dangerText,
+                    cursor: "pointer",
+                    fontSize: 12,
+                    fontWeight: 700,
+                  }}
+                >
+                  Remove Note
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
         {/* Daily history dots */}
         {isDaily && historyDates.length > 0 && (
           <div style={{ marginBottom: 20 }}>
@@ -3958,6 +4428,7 @@ function TaskDetailModal({
               {historyDates.map((ds) => {
                 const status = getDailyCalendarStatus(task, ds, currentDate);
                 const dotColor = DAILY_DOT_COLORS[status];
+                const dsNote = getTaskNote(task, ds);
                 return (
                   <div
                     key={ds}
@@ -3967,7 +4438,7 @@ function TaskDetailModal({
                         : status === "missed"
                         ? "Not completed"
                         : "Upcoming"
-                    }`}
+                    }${dsNote ? `\nNote: ${dsNote}` : ""}`}
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
@@ -3984,6 +4455,16 @@ function TaskDetailModal({
                     }}
                   >
                     <span>{formatShortDate(ds)}</span>
+                    {dsNote && (
+                      <StickyNote
+                        size={10}
+                        color={
+                          status === "completed"
+                            ? theme.statColors.completed
+                            : theme.primarySoft
+                        }
+                      />
+                    )}
                     <span
                       style={{
                         width: 7,
@@ -4026,7 +4507,7 @@ function TaskDetailModal({
           </button>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handlePrimaryClose}
             className="gb"
             style={{
               flex: 1,
@@ -4040,7 +4521,7 @@ function TaskDetailModal({
               fontWeight: 800,
             }}
           >
-            Close
+            {isNoteDirty ? "Save & Close" : "Close"}
           </button>
         </div>
       </div>

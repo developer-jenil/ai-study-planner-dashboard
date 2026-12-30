@@ -191,6 +191,23 @@ export function isTaskVisibleOnTasksPage(task) {
 }
 
 /**
+ * Returns whether a task counts toward today's Daily Progress summary:
+ * - Excludes dismissed daily tasks and ended/future daily schedules.
+ * - Includes active daily tasks (startDate <= todayStr <= endDate).
+ * - Includes pending normal tasks and normal tasks completed on todayStr.
+ * - Excludes normal tasks completed before todayStr.
+ */
+export function isIncludedInDailyProgress(task, todayStr = getLocalToday()) {
+  if (!task || !isTaskVisibleOnTasksPage(task)) return false;
+  if (isDailyTask(task)) {
+    return isDailyActiveOn(task, todayStr);
+  }
+  if (!task.completed) return true;
+  const completedDate = extractDateStr(task.completedAt || task.updatedAt || task.deadline);
+  return completedDate === todayStr;
+}
+
+/**
  * Returns whether a task counts as completed for the given current local date.
  * - Normal task: task.completed
  * - Daily task: completed on todayStr (or true if schedule has ended so it rests in Completed)
@@ -281,6 +298,60 @@ export function formatShortDate(dateStr) {
     month: "short",
     day: "numeric",
   });
+}
+
+/**
+ * Returns the saved reflection/status note for a task (or for dateStr on a daily task).
+ */
+export function getTaskNote(task, dateStr) {
+  if (!task) return "";
+  if (isDailyTask(task)) {
+    if (!isValidDateStr(dateStr) || !task.dailyNotes || typeof task.dailyNotes !== "object") {
+      return "";
+    }
+    const raw = task.dailyNotes[dateStr];
+    return typeof raw === "string" ? raw : "";
+  }
+  return typeof task.note === "string" ? task.note : "";
+}
+
+/**
+ * Counts how many distinct valid dates have a non-empty note on a daily task.
+ */
+export function getDailyNoteCount(task) {
+  if (!isDailyTask(task) || !task.dailyNotes || typeof task.dailyNotes !== "object") {
+    return 0;
+  }
+  return Object.entries(task.dailyNotes).filter(
+    ([dateKey, val]) => isValidDateStr(dateKey) && typeof val === "string" && val.trim().length > 0
+  ).length;
+}
+
+/**
+ * Builds a patch object updating a task's note (per-date for daily tasks).
+ * Passing an empty/whitespace string clears the note cleanly.
+ */
+export function buildTaskNotePatch(task, dateStr, noteText) {
+  const cleaned = typeof noteText === "string" ? noteText.trim() : "";
+  if (isDailyTask(task)) {
+    const nextNotes = {};
+    if (task.dailyNotes && typeof task.dailyNotes === "object" && !Array.isArray(task.dailyNotes)) {
+      for (const [key, val] of Object.entries(task.dailyNotes)) {
+        if (isValidDateStr(key) && typeof val === "string" && val.trim().length > 0) {
+          nextNotes[key] = val.trim();
+        }
+      }
+    }
+    if (isValidDateStr(dateStr)) {
+      if (cleaned) {
+        nextNotes[dateStr] = cleaned;
+      } else {
+        delete nextNotes[dateStr];
+      }
+    }
+    return { dailyNotes: nextNotes };
+  }
+  return { note: cleaned };
 }
 
 /**

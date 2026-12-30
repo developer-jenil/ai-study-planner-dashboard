@@ -21,6 +21,23 @@ const TaskSchema = new mongoose.Schema({
   description: {
     type: String,
   },
+  note: {
+    type: String,
+    default: '',
+  },
+  dailyNotes: {
+    type: Map,
+    of: String,
+    default: {},
+    validate: {
+      validator: (map) => {
+        if (!map) return true;
+        const keys = map instanceof Map ? Array.from(map.keys()) : Object.keys(map);
+        return keys.every((k) => DATE_STR_REGEX.test(k));
+      },
+      message: 'dailyNotes keys must be in YYYY-MM-DD format',
+    },
+  },
   completed: {
     type: Boolean,
     default: false,
