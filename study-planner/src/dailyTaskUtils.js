@@ -355,6 +355,167 @@ export function buildTaskNotePatch(task, dateStr, noteText) {
 }
 
 /**
+ * Returns the earliest valid calendar date tracked across all tasks (capped at fallbackDate),
+ * falling back to 6 days prior to fallbackDate when no earlier history exists.
+ */
+export function getEarliestTrackedDate(tasks, fallbackDate = getLocalToday()) {
+  const safeEnd = isValidDateStr(fallbackDate) ? fallbackDate : getLocalToday();
+  const [ey, em, ed] = safeEnd.split("-").map(Number);
+  const defaultStart = localDaysFromNow(-6, new Date(ey, em - 1, ed));
+
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    return defaultStart;
+  }
+
+  let earliest = null;
+  const consider = (dateStr) => {
+    if (!isValidDateStr(dateStr) || dateStr > safeEnd) return;
+    if (!earliest || dateStr < earliest) earliest = dateStr;
+  };
+
+  for (const t of tasks) {
+    if (!t) continue;
+    if (isDailyTask(t)) {
+      consider(t.startDate);
+      for (const d of getCompletedDates(t)) {
+        consider(d);
+      }
+    } else if (t.completed) {
+      consider(extractDateStr(t.completedAt || t.updatedAt || t.deadline));
+    }
+    if (t.createdAt) {
+      consider(extractDateStr(t.createdAt));
+    }
+  }
+
+  return earliest && earliest < defaultStart ? earliest : defaultStart;
+}
+
+/**
+ * Formats a YYYY-MM-DD date string as a short chart axis label (optionally including 2-digit year).
+ */
+function formatAxisDate(dateStr, includeYear = false) {
+  if (!isValidDateStr(dateStr)) return dateStr || "";
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    ...(includeYear ? { year: "2-digit" } : {}),
+  });
+}
+
+/**
+ * Builds Recharts-ready progress series between startDate and endDate (inclusive).
+ * Automatically buckets multi-year spans (>366 days) so the full history stays readable and fast.
+ */
+export function buildProgressChartData(tasks, startDate, endDate, dailyTarget = 3) {
+  if (!isValidDateStr(startDate) || !isValidDateStr(endDate) || endDate < startDate) {
+    return {
+      points: [],
+      totalDays: 0,
+      totalCompleted: 0,
+      averagePerDay: 0,
+      bucketSize: 1,
+      bestPoint: null,
+    };
+  }
+
+  // Pre-index completed task titles per local calendar date in one pass
+  const completionsByDate = new Map();
+  if (Array.isArray(tasks)) {
+    for (const t of tasks) {
+      if (!t) continue;
+      const title = typeof t.title === "string" && t.title.trim() ? t.title.trim() : "Untitled task";
+      if (isDailyTask(t)) {
+        for (const ds of getCompletedDates(t)) {
+          if (ds < startDate || ds > endDate) continue;
+          const list = completionsByDate.get(ds);
+          if (list) list.push(title);
+          else completionsByDate.set(ds, [title]);
+        }
+      } else if (t.completed) {
+        const ds = extractDateStr(t.completedAt || t.updatedAt || t.deadline);
+        if (isValidDateStr(ds) && ds >= startDate && ds <= endDate) {
+          const list = completionsByDate.get(ds);
+          if (list) list.push(title);
+          else completionsByDate.set(ds, [title]);
+        }
+      }
+    }
+  }
+
+  const totalDays = countInclusiveDays(startDate, endDate);
+  const spansMultipleYears = startDate.slice(0, 4) !== endDate.slice(0, 4);
+  const bucketSize = totalDays <= 366 ? 1 : totalDays <= 1095 ? 7 : 30;
+  const maxDaysCap = Math.min(totalDays, 3650);
+  const allDates = enumerateDates(startDate, endDate, maxDaysCap);
+
+  const points = [];
+  let totalCompleted = 0;
+  let bestPoint = null;
+
+  for (let i = 0; i < allDates.length; i += bucketSize) {
+    const chunk = allDates.slice(i, i + bucketSize);
+    const first = chunk[0];
+    const last = chunk[chunk.length - 1];
+    const titles = [];
+    let count = 0;
+    for (const ds of chunk) {
+      const list = completionsByDate.get(ds);
+      if (list && list.length > 0) {
+        count += list.length;
+        titles.push(...list);
+      }
+    }
+    totalCompleted += count;
+
+    let label = "";
+    let fullLabel = "";
+    if (bucketSize === 1) {
+      if (totalDays <= 7) {
+        const [y, m, d] = first.split("-").map(Number);
+        label = new Date(y, m - 1, d).toLocaleDateString("en-US", { weekday: "short" });
+      } else {
+        label = formatAxisDate(first, spansMultipleYears);
+      }
+      fullLabel = formatDisplayDate(first);
+    } else {
+      label = formatAxisDate(first, spansMultipleYears);
+      fullLabel =
+        first === last
+          ? formatDisplayDate(first)
+          : `${formatShortDate(first)} – ${formatDisplayDate(last)}`;
+    }
+
+    const point = {
+      key: first,
+      date: first,
+      endDate: last,
+      label,
+      fullLabel,
+      Completed: count,
+      Target: dailyTarget * chunk.length,
+      daysInBucket: chunk.length,
+      titles,
+    };
+    points.push(point);
+
+    if (count > 0 && (!bestPoint || count > bestPoint.Completed)) {
+      bestPoint = point;
+    }
+  }
+
+  return {
+    points,
+    totalDays,
+    totalCompleted,
+    averagePerDay: totalDays > 0 ? Number((totalCompleted / totalDays).toFixed(1)) : 0,
+    bucketSize,
+    bestPoint,
+  };
+}
+
+/**
  * Returns all tasks that belong on a specific calendar dateStr (normal + daily scheduled history).
  */
 export function getTasksForCalendarDate(tasks, dateStr) {

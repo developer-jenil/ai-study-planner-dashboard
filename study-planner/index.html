@@ -3,16 +3,22 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Study Planner</title>
+    <title>StudyFlow — Spatial Study Planner</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
     <script>
       try {
         var t = localStorage.getItem("studyflow-theme");
-        if (t === "sunset" || t === "emerald" || t === "lime" || t === "ivory") {
-          document.documentElement.setAttribute("data-theme", t);
-        } else {
-          document.documentElement.setAttribute("data-theme", "sunset");
-        }
-      } catch (e) {}
+        var valid = t === "spatial" || t === "sunset" || t === "emerald" || t === "lime" || t === "ivory";
+        document.documentElement.setAttribute("data-theme", valid ? t : "spatial");
+        document.documentElement.style.colorScheme = t === "ivory" ? "light" : "dark";
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "spatial");
+      }
     </script>
   </head>
   <body>
